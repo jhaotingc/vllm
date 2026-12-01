@@ -53,6 +53,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    gdn_replayssm_ring_len,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -425,6 +426,7 @@ class Qwen3_5ForCausalLMBase(
             hf_config.linear_conv_kernel_dim,
             num_spec,
             cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            replayssm_ring_len=gdn_replayssm_ring_len(vllm_config),
         )
 
     @classmethod
@@ -651,6 +653,7 @@ class Qwen3_5ForConditionalGeneration(
             hf_config.linear_conv_kernel_dim,
             num_spec,
             cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            replayssm_ring_len=gdn_replayssm_ring_len(vllm_config),
         )
 
     @classmethod

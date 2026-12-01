@@ -33,6 +33,20 @@ def mamba_state_alignment(vllm_config: "VllmConfig") -> int:
     return 16 if vllm_config.use_flashinfer_replayssm else 1
 
 
+# Rows of FlashInfer's GDN ReplaySSM ring (RING_SLOTS in its ucache kernels).
+FLASHINFER_GDN_REPLAYSSM_RING_LEN = 32
+
+
+def gdn_replayssm_ring_len(vllm_config: "VllmConfig") -> int | None:
+    """Rows of each GDN ReplaySSM ring, or None for the Triton default.
+
+    FlashInfer's GDN ReplaySSM kernel addresses a fixed 32-row ring.
+    """
+    if vllm_config.use_flashinfer_replayssm:
+        return FLASHINFER_GDN_REPLAYSSM_RING_LEN
+    return None
+
+
 @functools.lru_cache
 def get_conv_state_layout() -> ConvStateLayoutType:
     """Return the SSM conv state layout.
@@ -277,9 +291,13 @@ class MambaStateShapeCalculator:
         conv_kernel_size: int,
         num_spec: int = 0,
         replayssm_buffer_len: int | None = None,
+        replayssm_ring_len: int | None = None,
     ):
-        """Append the ReplaySSM rings of length `replayssm_buffer_len` when
-        it is set."""
+        """Append the ReplaySSM rings when `replayssm_buffer_len` is set.
+
+        The rings hold `replayssm_buffer_len` rows, plus `1 + num_spec` with
+        speculative decoding, or `replayssm_ring_len` rows when it is given.
+        """
         conv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size),
@@ -290,7 +308,11 @@ class MambaStateShapeCalculator:
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
         if replayssm_buffer_len is None:
             return conv_state_shape, temporal_state_shape
-        if num_spec > 0:
+        if replayssm_ring_len is not None:
+            # A fixed ring still holds the live and current verify windows.
+            assert replayssm_ring_len >= replayssm_buffer_len + 1 + num_spec
+            replayssm_buffer_len = replayssm_ring_len
+        elif num_spec > 0:
             # The tracker contract keeps the live and current verify windows.
             replayssm_buffer_len += 1 + num_spec
         return (

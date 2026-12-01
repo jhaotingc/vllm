@@ -38,7 +38,10 @@ class MambaConfig:
     """Configuration for Mamba SSM backends."""
 
     backend: MambaBackendEnum = MambaBackendEnum.TRITON
-    """Mamba SSU backend to use."""
+    """Mamba SSU backend to use. Gated DeltaNet models (Qwen3.5, Qwen4Exp) keep
+    "flashinfer" only for ReplaySSM speculative decoding with 3 or 7
+    speculative tokens and a float16 SSM state, where FlashInfer's kernel
+    verifies the draft window; otherwise they fall back to "triton"."""
 
     enable_stochastic_rounding: bool = False
     """Enable stochastic rounding when writing SSM state to fp16 cache.

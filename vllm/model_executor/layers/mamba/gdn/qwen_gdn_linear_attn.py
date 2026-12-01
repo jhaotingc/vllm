@@ -48,6 +48,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weigh
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    gdn_replayssm_ring_len,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -56,6 +57,13 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
     gather_initial_states,
+)
+from vllm.model_executor.layers.mamba.ops.gdn_flashinfer import (
+    flashinfer_gdn_cursor_buffer,
+    flashinfer_gdn_replay_cursors,
+    flashinfer_gdn_replay_module,
+    flashinfer_gdn_replay_unsupported_reason,
+    flashinfer_gdn_replay_verify,
 )
 from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
     gdn_prefill_conv,
@@ -724,6 +732,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.cache_config.replayssm_buffer_len
             if self.cache_config.use_replayssm
             else None,
+            replayssm_ring_len=gdn_replayssm_ring_len(self.vllm_config),
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
@@ -967,6 +976,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
+        # The config keeps --mamba-backend flashinfer only when FlashInfer's
+        # kernel can verify the draft window; it then replays on the same rings
+        # and trackers as the Triton kernel.
+        self.use_flashinfer_gdn_replay = False
+        # Detached A_log/dt_bias for FlashInfer, made on its first call (after
+        # weight loading): its DLPack export rejects tensors that require
+        # grad, and it caches its bf16 cast per tensor object.
+        self._flashinfer_gates: tuple[torch.Tensor, torch.Tensor] | None = None
+        if (
+            self.use_replayssm
+            and vllm_config.mamba_config.backend == MambaBackendEnum.FLASHINFER
+        ):
+            reason = flashinfer_gdn_replay_unsupported_reason(vllm_config)
+            if reason is None:
+                try:
+                    flashinfer_gdn_replay_module(*self.get_state_dtype()[1:3])
+                except (ImportError, RuntimeError, ValueError) as e:
+                    reason = f"cannot load its kernel ({e})"
+            self.use_flashinfer_gdn_replay = reason is None
+            if reason is not None:
+                logger.warning_once(
+                    "FlashInfer GDN ReplaySSM %s; replaying through Triton.", reason
+                )
+        if self.use_replayssm and self.num_spec > 0:
+            logger.info_once(
+                "GDN ReplaySSM verify kernel: %s",
+                "flashinfer" if self.use_flashinfer_gdn_replay else "triton",
+            )
         # Per-slot ring counters, bound by initialize_replayssm_ring_trackers().
         self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
         self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
@@ -986,8 +1023,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return "does not support scaled beta (linear_allow_neg_eigval)"
         if vllm_config.num_speculative_tokens + 1 > 8:
             return "verifies at most 8 tokens per step (num_speculative_tokens <= 7)"
-        if vllm_config.mamba_config.backend != MambaBackendEnum.TRITON:
-            return "requires --mamba-backend triton"
+        if vllm_config.mamba_config.backend not in (
+            MambaBackendEnum.TRITON,
+            MambaBackendEnum.FLASHINFER,
+        ):
+            return "requires --mamba-backend triton or flashinfer"
         if vllm_config.mamba_config.enable_stochastic_rounding:
             return "does not support --enable-mamba-cache-stochastic-rounding"
         if vllm_config.cache_config.replayssm_buffer_len > GDN_MAX_BUFFER_LEN:
@@ -2237,25 +2277,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             kv_cache = self.kv_cache
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
-            gdn_replayssm_verify(
+            if not self._flashinfer_replay_verify(
                 mixed_qkv_spec,
                 a_spec,
                 b_spec,
-                self.A_log,
-                self.dt_bias,
-                kv_cache[1],
-                kv_cache[2],
-                kv_cache[3],
-                kv_cache[4],
-                self._replayssm_ring_start,
-                self._replayssm_prev_num_accepted,
                 spec_state_indices_tensor[:num_spec_decodes, 0],
-                spec_query_start_loc[: num_spec_decodes + 1],
                 spec_out,
-                max_query_len=self.num_spec + 1,
-                logical_window=self.replayssm_buffer_len,
-                scale=self.head_k_dim**-0.5,
-            )
+            ):
+                gdn_replayssm_verify(
+                    mixed_qkv_spec,
+                    a_spec,
+                    b_spec,
+                    self.A_log,
+                    self.dt_bias,
+                    kv_cache[1],
+                    kv_cache[2],
+                    kv_cache[3],
+                    kv_cache[4],
+                    self._replayssm_ring_start,
+                    self._replayssm_prev_num_accepted,
+                    spec_state_indices_tensor[:num_spec_decodes, 0],
+                    spec_query_start_loc[: num_spec_decodes + 1],
+                    spec_out,
+                    max_query_len=self.num_spec + 1,
+                    logical_window=self.replayssm_buffer_len,
+                    scale=self.head_k_dim**-0.5,
+                )
             core_attn_out_spec, last_recurrent_state = spec_out.unsqueeze(0), None
         elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
@@ -2759,6 +2806,68 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_qk_l2norm_in_kernel=True,
         )
         return
+
+    def _flashinfer_replay_verify(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        slots: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Verify the draft window with FlashInfer's ReplaySSM kernel.
+
+        Returns False, leaving the step to the Triton kernel, when FlashInfer
+        is off or the rows hold different numbers of tokens.
+        """
+        num_rows = slots.size(0)
+        num_tokens = self.num_spec + 1
+        if not self.use_flashinfer_gdn_replay:
+            return False
+        if mixed_qkv.size(0) != num_rows * num_tokens:
+            logger.warning_once(
+                "FlashInfer GDN ReplaySSM verifies the same number of tokens "
+                "in every row; replaying uneven steps through Triton."
+            )
+            return False
+        assert self.replayssm_buffer_len is not None
+        # The cache group's layers share slots and trackers: its first layer
+        # (the ReplaySSM planner) gathers the cursors once per step.
+        cursors = flashinfer_gdn_cursor_buffer(
+            self._replayssm_ring_start,
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+        )
+        if self._plans_replayssm_decode:
+            flashinfer_gdn_replay_cursors(
+                slots,
+                self._replayssm_ring_start,
+                self._replayssm_prev_num_accepted,
+                cursors,
+            )
+        if self._flashinfer_gates is None:
+            self._flashinfer_gates = (self.A_log.detach(), self.dt_bias.detach())
+        A_log, dt_bias = self._flashinfer_gates
+        kv_cache = self.kv_cache
+        flashinfer_gdn_replay_verify(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            kv_cache[1],
+            kv_cache[2],
+            kv_cache[3],
+            kv_cache[4],
+            cursors[0, :num_rows],
+            cursors[1, :num_rows],
+            cursors[2, :num_rows],
+            out.view(num_rows, num_tokens, *out.shape[1:]),
+            num_k_heads=self.num_k_heads // self.tp_size,
+            head_k_dim=self.head_k_dim,
+            logical_window=self.replayssm_buffer_len,
+            scale=self.head_k_dim**-0.5,
+        )
+        return True
 
     def _replayssm_decode(
         self,

@@ -442,6 +442,32 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+def _resolve_gdn_mamba_backend(config: "VllmConfig") -> None:
+    """Keep `--mamba-backend flashinfer` for Gated DeltaNet models only when
+    FlashInfer's ReplaySSM kernel can verify the draft window; otherwise fall
+    back to the Triton backend (and its ReplaySSM, when enabled)."""
+    if config.mamba_config.backend != MambaBackendEnum.FLASHINFER:
+        return
+    model_config = config.model_config
+    hf_config = getattr(model_config, "hf_text_config", None)
+    if getattr(hf_config, "linear_key_head_dim", None) is None:
+        return
+    from vllm.model_executor.layers.mamba.ops.gdn_flashinfer import (
+        flashinfer_gdn_replay_unsupported_reason,
+    )
+
+    reason = flashinfer_gdn_replay_unsupported_reason(config)
+    if reason is None:
+        return
+    logger.warning(
+        "The FlashInfer Gated DeltaNet kernel %s; falling back to "
+        "--mamba-backend triton%s.",
+        reason,
+        " with ReplaySSM" if config.cache_config.use_replayssm else "",
+    )
+    config.mamba_config.backend = MambaBackendEnum.TRITON
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -3842,6 +3868,7 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_mamba_cached_kernel(self) -> "VllmConfig":
+        _resolve_gdn_mamba_backend(self)
         if not self.cache_config.use_replayssm:
             self.cache_config.use_kda_recoverssm = False
             return self
