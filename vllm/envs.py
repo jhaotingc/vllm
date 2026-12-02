@@ -329,6 +329,8 @@ if TYPE_CHECKING:
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
+    VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: int = 0
+    VLLM_ERGO_SP_FUSED_REDUCE_SCATTER_MIN_ROWS: int = 1024
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
@@ -1795,8 +1797,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
-    # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
-    # ranks must belong to one NVLink domain.
+    # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
+    # attention ``wo``). All TP ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
@@ -2279,6 +2281,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SM100 kernel as the routed FP4 experts.
     "VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION": lambda: bool(
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
+    ),
+    # Gathered rows (shard rows x TP size) from which Ergo's token-sharded
+    # all-gather runs fused into the `wqkv` GEMM (torch symmetric memory);
+    # 0 (default) keeps it unfused.
+    "VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS", "0")
+    ),
+    # With VLLM_ENABLE_GEMM_RS=1, tokens from which Ergo's attention `wo` runs
+    # fused with the token-sharded reduce-scatter (the GEMM-RS kernel).
+    "VLLM_ERGO_SP_FUSED_REDUCE_SCATTER_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_ERGO_SP_FUSED_REDUCE_SCATTER_MIN_ROWS", "1024")
     ),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see

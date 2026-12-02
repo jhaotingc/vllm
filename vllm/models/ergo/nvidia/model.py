@@ -4,14 +4,24 @@
 
 The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
+
+On MegaMoE with TP > 1 the residual stream is token-sharded over the TP group:
+each rank holds its `sp_shard` rows of the batch padded to a multiple of the TP
+size. TP-sharded projections all-gather their normed input and reduce-scatter
+their output, and the norms, residual mixes and the MoE layers (routed plus
+fused shared expert) run on the shard.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -24,13 +34,31 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.common.ops.sequence_parallel import (
+    opaque_sp_all_gather,
+    opaque_sp_shard,
+    sp_padding_mask,
+)
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
 
 from ..configs import ErgoConfig
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
+from .ops.sequence_parallel import init_projection_fusion
+
+
+def use_sequence_parallel_residual(vllm_config: VllmConfig) -> bool:
+    """Whether the residual stream is token-sharded: Ergo on MegaMoE under
+    expert parallelism with TP > 1."""
+    parallel_config = vllm_config.parallel_config
+    return (
+        vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and parallel_config.enable_expert_parallel
+        and parallel_config.tensor_parallel_size > 1
+    )
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -46,6 +74,7 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
+        sequence_parallel = use_sequence_parallel_residual(vllm_config)
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
@@ -53,6 +82,7 @@ class ErgoDecoderLayer(nn.Module):
             vllm_config.cache_config,
             linear_quant_config,
             prefix=f"{prefix}.attention",
+            sequence_parallel=sequence_parallel,
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -65,12 +95,14 @@ class ErgoDecoderLayer(nn.Module):
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
+                sequence_parallel=sequence_parallel,
             )
         else:
             self.feed_forward = ErgoMLP(
                 config,
                 linear_quant_config,
                 prefix=f"{prefix}.feed_forward",
+                sequence_parallel=sequence_parallel,
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
@@ -83,7 +115,8 @@ class ErgoDecoderLayer(nn.Module):
         next_norm: RMSNorm,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
-        input of `next_norm`'s projection (the next block or the head)."""
+        input of `next_norm`'s projection (the next block or the head); all
+        three are token shards under sequence parallelism."""
         residual, ffn_input = residual_norm(
             self.attention(positions, attention_input),
             residual,
@@ -96,7 +129,8 @@ class ErgoDecoderLayer(nn.Module):
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
-            shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            if shared is not None:
+                shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
             ffn_output = self.feed_forward(ffn_input)
         return residual_norm(
@@ -120,12 +154,27 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.dtype = vllm_config.model_config.dtype
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
+        self.sequence_parallel = use_sequence_parallel_residual(vllm_config)
+        tp_size = get_tensor_model_parallel_world_size()
+        moe_padding_shard = None
+        if (
+            vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+            and tp_size > 1
+            and envs.VLLM_MOE_SKIP_PADDING
+        ):
+            moe_padding_shard = torch.empty(
+                cdiv(vllm_config.scheduler_config.max_num_batched_tokens, tp_size),
+                dtype=torch.bool,
+            )
+        self.register_buffer("moe_padding_shard", moe_padding_shard, persistent=False)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             params_dtype=torch.float32,
             prefix=f"{prefix}.embed_tokens",
         )
+        if self.sequence_parallel:
+            init_projection_fusion(vllm_config, config.hidden_size)
         self.layers = nn.ModuleList(
             ErgoDecoderLayer(
                 vllm_config,
@@ -141,22 +190,52 @@ class ErgoModel(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    @contextmanager
+    def shard_moe_padding_mask(self, num_tokens: int) -> Iterator[None]:
+        """Inside the block the forward context's padding mask is this TP
+        rank's shard of a `num_tokens`-row batch, which MegaMoE routes; the
+        rows padding the batch to a multiple of the TP size are padding.
+        Computed once per forward, outside the compiled forward, into a static
+        buffer whose address the captured graphs read."""
+        if self.moe_padding_shard is None or not is_forward_context_available():
+            yield
+            return
+        forward_context = get_forward_context()
+        is_padding = forward_context.is_padding
+        mask = sp_padding_mask(
+            None if is_padding is None else is_padding[:num_tokens],
+            self.moe_padding_shard.new_empty(num_tokens),
+        )
+        shard = self.moe_padding_shard[: mask.shape[0]]
+        shard.copy_(mask)
+        forward_context.is_padding = shard
+        try:
+            yield
+        finally:
+            forward_context.is_padding = is_padding
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        num_tokens = positions.shape[0]
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        if self.sequence_parallel:
+            inputs_embeds = opaque_sp_shard(inputs_embeds)
         residual = inputs_embeds.float()
         hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                aux_hidden_states.append(residual.to(self.dtype))
+                aux = residual.to(self.dtype)
+                if self.sequence_parallel:
+                    aux = opaque_sp_all_gather(aux)[:num_tokens]
+                aux_hidden_states.append(aux)
             next_norm = (
                 self.layers[layer_id + 1].attention_norm
                 if layer_id + 1 < len(self.layers)
@@ -165,6 +244,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
             residual, hidden_states = layer(
                 positions, residual, hidden_states, next_norm
             )
+        if self.sequence_parallel:
+            hidden_states = opaque_sp_all_gather(hidden_states)[:num_tokens]
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -230,7 +311,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, inputs_embeds)
+        with self.model.shard_moe_padding_mask(positions.shape[0]):
+            return self.model(input_ids, positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

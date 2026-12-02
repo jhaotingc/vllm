@@ -27,7 +27,7 @@ if(DEEPGEMM_SRC_DIR)
   set(deepgemm_SOURCE_DIR "${DEEPGEMM_SRC_DIR}")
   message(STATUS "DeepGEMM using local DEEPGEMM_SRC_DIR: ${deepgemm_SOURCE_DIR}")
 else()
-  set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/vllm-project/DeepGEMM.git")
+  set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/sawsa307/DeepGEMM.git")
   # Pinned to the fork's dev branch: upstream's 26/09/30 release (2.8.1)
   # plus the SM120 port, the SM90 paged-MQA kv_block=32/next_n=4 port,
   # configurable SwiGLU alpha/beta, SiTU for FP8/FP4 Mega MoE, and NVFP4
@@ -43,9 +43,12 @@ else()
   # plus the SM90 paged-MQA metadata kernel compiled once for every batch size
   # (vllm-project/DeepGEMM#63), the SM90 mHC prenorm GEMM WGMMA register
   # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
-  # with 128x128 block scales (vllm-project/DeepGEMM#57).
+  # with 128x128 block scales (vllm-project/DeepGEMM#57), the 26/11/26
+  # upstream release (vllm-project/DeepGEMM#71), and the SM100 Mega MoE
+  # relu2 activation, per-expert post-expert RMSNorm and BF16 shared experts
+  # (vllm-project/DeepGEMM#79; pinned to its branch until it merges).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "44cba7d28066182852005c59052f035ebc18e211")
+  set(_DEEPGEMM_UPSTREAM_TAG "469b623ccbfd3844fdf0acb10d609a15d0b936e0")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
