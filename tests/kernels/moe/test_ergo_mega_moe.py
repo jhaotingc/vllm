@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo on DeepGEMM MegaMoE: the ReLU² MXFP8 experts, their loading, norm
 scales, fused BF16 shared expert, and the token-sharded residual with its
-attention collectives fused into the projections. CPU unless a GPU is named;
-the kernel numerics live in `test_deep_gemm_mega_moe.py`."""
+attention collectives fused into the projections. Mocked collectives run on
+the current platform. Kernel numerics live in `test_deep_gemm_mega_moe.py`."""
 
 import sys
 import threading
@@ -826,11 +826,11 @@ def test_shard_bookkeeping_has_no_token_count_branch(monkeypatch, backend):
         backend=backend,
         options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
     )
-    x = torch.randn(8, 4)
+    x = torch.randn(8, 4, device=DEVICE)
     torch._dynamo.mark_dynamic(x, 0)
     compiled(x)
     for n in (1, 2, 3, 5, 13):
-        x = torch.randn(n, 4)
+        x = torch.randn(n, 4, device=DEVICE)
         assert torch.equal(compiled(x), sp_shard(x))
 
 
@@ -886,8 +886,8 @@ def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, t
     monkeypatch.setitem(
         sys.modules, GEMM_RS_MODULE, SimpleNamespace(get_gemm_rs_ar=lambda: gemm_rs)
     )
-    wqkv = _StubLinear("wqkv", torch.randn(8, 16).to(torch.bfloat16))
-    wo = _StubLinear("wo", torch.randn(16, 8).to(torch.bfloat16))
+    wqkv = _StubLinear("wqkv", torch.randn(8, 16, dtype=torch.bfloat16, device=DEVICE))
+    wo = _StubLinear("wo", torch.randn(16, 8, dtype=torch.bfloat16, device=DEVICE))
     context = ForwardContext(
         no_compile_layers={"wqkv": wqkv, "wo": wo}, attn_metadata={}, slot_mapping={}
     )
@@ -906,10 +906,12 @@ def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, t
         ran = []
         for num_tokens, _, _ in cases:
             before = dict(fused[rank])
-            shard = torch.randn(cdiv(num_tokens, tp_size), 16).to(torch.bfloat16)
+            shard = torch.randn(
+                cdiv(num_tokens, tp_size), 16, dtype=torch.bfloat16, device=DEVICE
+            )
             qkv = fusion.sp_all_gather_linear(shard, wqkv, num_tokens, (2048, 8192))
             assert qkv.shape == (num_tokens, 8)
-            attn = torch.randn(num_tokens, 8).to(torch.bfloat16)
+            attn = torch.randn(num_tokens, 8, dtype=torch.bfloat16, device=DEVICE)
             out = fusion.sp_linear_reduce_scatter(attn, wo, 1024)
             assert out.shape == (cdiv(num_tokens, tp_size), 16)
             ran.append(
