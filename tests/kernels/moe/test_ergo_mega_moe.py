@@ -190,6 +190,7 @@ def _fake_deep_gemm(launches: list | None = None, buffers: list | None = None):
             )
 
     return SimpleNamespace(
+        FP8_FP4_MEGA_MOE_ACTIVATIONS=("relu2",),
         get_symm_buffer_for_mega_moe=get_symm_buffer_for_mega_moe,
         fp8_fp4_mega_moe=fp8_fp4_mega_moe,
         get_block_m_for_mega_moe=lambda *args: 8,
@@ -354,15 +355,17 @@ def test_ergo_slab_load_is_bit_identical_to_online_mxfp8():
 
 
 @pytest.mark.parametrize(
-    ("buffer_takes_norm", "kernel_takes_norm", "missing"),
+    ("supports_relu2", "buffer_takes_norm", "kernel_takes_norm", "missing"),
     [
-        (True, True, None),
-        (False, True, "the relu2 activation and the post-expert norm"),
-        (True, False, "the post-expert norm"),
+        (True, True, True, None),
+        (False, True, True, "the relu2 activation"),
+        (False, False, True, "the relu2 activation and the post-expert norm"),
+        (True, False, True, "the post-expert norm"),
+        (True, True, False, "the post-expert norm"),
     ],
 )
 def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
-    monkeypatch, buffer_takes_norm, kernel_takes_norm, missing
+    monkeypatch, supports_relu2, buffer_takes_norm, kernel_takes_norm, missing
 ):
     """A DeepGEMM build without ReLU² or the post-expert norm fails at layer
     construction, naming the build to install."""
@@ -380,6 +383,7 @@ def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
         pass
 
     fake = SimpleNamespace(
+        FP8_FP4_MEGA_MOE_ACTIVATIONS=("relu2",) if supports_relu2 else ("swiglu",),
         get_symm_buffer_for_mega_moe=buffer if buffer_takes_norm else old_buffer,
         fp8_fp4_mega_moe=fp8_fp4_mega_moe if kernel_takes_norm else old_kernel,
     )

@@ -283,20 +283,23 @@ def check_deep_gemm_mega_moe_kernel_options(
 
     deep_gemm = _import_deep_gemm()
     missing = []
-    try:
-        buffer_api = set(signature(deep_gemm.get_symm_buffer_for_mega_moe).parameters)
-    except (AttributeError, TypeError, ValueError):
-        buffer_api = set()
-    has_fp8_fp4_extension = "with_post_expert_norm" in buffer_api
-    if activation.name == "relu2" and not has_fp8_fp4_extension:
+    if activation.name == "relu2" and "relu2" not in getattr(
+        deep_gemm, "FP8_FP4_MEGA_MOE_ACTIVATIONS", ()
+    ):
         missing.append("the relu2 activation")
     if post_expert_norm:
+        try:
+            buffer_api = set(
+                signature(deep_gemm.get_symm_buffer_for_mega_moe).parameters
+            )
+        except (AttributeError, TypeError, ValueError):
+            buffer_api = set()
         try:
             api = set(signature(getattr(deep_gemm, weight_format.kernel)).parameters)
         except (AttributeError, TypeError, ValueError):
             api = set()
         if (
-            not has_fp8_fp4_extension
+            "with_post_expert_norm" not in buffer_api
             or not {
                 "post_expert_norm_scales",
                 "post_expert_norm_eps",
