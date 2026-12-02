@@ -110,14 +110,6 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    @property
-    def fuses_all_gather(self) -> bool:
-        return self.all_gather_rows is not None
-
-    @property
-    def fuses_reduce_scatter(self) -> bool:
-        return self.reduce_scatter_min_rows is not None
-
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Under sequence parallelism `x` and the output are token shards."""
         if self.all_gather_rows is not None:

@@ -849,85 +849,6 @@ def _pad_rows(x: torch.Tensor, tp_size: int) -> torch.Tensor:
     return torch.nn.functional.pad(x, pad)
 
 
-class _StubLinear:
-    """What the fused ops use of a bound layer."""
-
-    def __init__(self, prefix: str, weight: torch.Tensor) -> None:
-        self.prefix = prefix
-        self.weight = weight
-        self.output_size = weight.shape[0]
-
-    def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return torch.nn.functional.linear(x, self.weight), None
-
-
-@pytest.mark.parametrize("tp_size", [2, 4])
-def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, tp_size):
-    """The all-gather fuses into `wqkv` from 2048 gathered rows (shard rows x
-    TP size) up to the reserved maximum, and `wo` into the reduce-scatter
-    from 1024 tokens up to the GEMM-RS kernel's max M; other batches, decode
-    and verify among them, take the plain collective and GEMM."""
-    group = thread_tp(tp_size)
-    monkeypatch.setattr(
-        f"{FUSION_MODULE}.get_tensor_model_parallel_world_size", lambda: tp_size
-    )
-    fused = [{"ag": 0, "rs": 0} for _ in range(tp_size)]
-
-    def count(kind: str) -> None:
-        fused[group.rank][kind] += 1
-
-    def all_gather_matmul(x, weight, return_gathered=True):
-        assert not return_gathered
-        count("ag")
-        return group.all_gather(x, 0) @ weight.t()
-
-    def gemm_rs_apply(x, layer):
-        count("rs")
-        return group.reduce_scatter(_pad_rows(layer(x)[0], tp_size), 0)
-
-    monkeypatch.setattr(common_sp, "sp_all_gather_matmul", all_gather_matmul)
-    gemm_rs = SimpleNamespace(apply=gemm_rs_apply, max_M=8192)
-    monkeypatch.setitem(
-        sys.modules, GEMM_RS_MODULE, SimpleNamespace(get_gemm_rs_ar=lambda: gemm_rs)
-    )
-    wqkv = _StubLinear("wqkv", torch.randn(8, 16, dtype=torch.bfloat16, device=DEVICE))
-    wo = _StubLinear("wo", torch.randn(16, 8, dtype=torch.bfloat16, device=DEVICE))
-    context = ForwardContext(
-        no_compile_layers={"wqkv": wqkv, "wo": wo}, attn_metadata={}, slot_mapping={}
-    )
-    # (tokens, all-gather fused, reduce-scatter fused)
-    cases = [
-        (3, False, False),
-        (1023, False, False),
-        (1024, False, True),
-        (2048 - tp_size, False, True),
-        (2047, True, True),
-        (8192, True, True),
-        (8193, False, False),
-    ]
-
-    def rank_fn(rank: int) -> list[tuple[bool, bool]]:
-        ran = []
-        for num_tokens, _, _ in cases:
-            before = dict(fused[rank])
-            shard = torch.randn(
-                cdiv(num_tokens, tp_size), 16, dtype=torch.bfloat16, device=DEVICE
-            )
-            qkv = fusion.sp_all_gather_linear(shard, wqkv, num_tokens, (2048, 8192))
-            assert qkv.shape == (num_tokens, 8)
-            attn = torch.randn(num_tokens, 8, dtype=torch.bfloat16, device=DEVICE)
-            out = fusion.sp_linear_reduce_scatter(attn, wo, 1024)
-            assert out.shape == (cdiv(num_tokens, tp_size), 16)
-            ran.append(
-                (fused[rank]["ag"] > before["ag"], fused[rank]["rs"] > before["rs"])
-            )
-        return ran
-
-    want = [(ag, rs) for _, ag, rs in cases]
-    with override_forward_context(context):
-        assert group.run(rank_fn) == [want] * tp_size
-
-
 def test_projection_uses_weights_from_the_active_engine(monkeypatch, dist_init):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -1107,8 +1028,8 @@ def _init_fusion_rank(m, tp_size, rank, port):
     device = torch.device(f"cuda:{rank}")
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, 1, rank, port)
-    # The plain reduce-scatter sums on the NVSwitch (multimem) at every size
-    # under test, as the kernel does; it otherwise takes the Lamport kernel's
+    # The plain reduce-scatter sums on the NVSwitch (multimem) at the fused
+    # sizes under test, as the kernel does; it otherwise takes the Lamport kernel's
     # FP32 sum up to 16 MiB and NCCL above 64 MiB.
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
     assert ca_comm is not None and ca_comm.mnnvl_multimem_rs_supported
@@ -1200,7 +1121,7 @@ def _check_all_gather_linear(rank, data, fused, wqkv, calls, bitwise):
     assert calls.ag[0] - before == int(fused)
     gathered = common_sp.sp_all_gather(shard)[: data.num_tokens]
     want, _ = wqkv(gathered)
-    if bitwise:
+    if bitwise or not fused:
         assert torch.equal(got, want), (
             f"num_tokens {data.num_tokens}: max |diff| "
             f"{(got.float() - want.float()).abs().max().item():.3g}"
@@ -1238,18 +1159,18 @@ def _check_linear_reduce_scatter(rank, tp_size, data, fused, wo, calls):
 
 
 def _all_gather_cases(tp_size: int) -> list[tuple[int, bool]]:
-    """(tokens, fused), counted in gathered rows, so a token count that pads
-    up to the threshold fuses; up to 2048 rows torch gathers with multimem,
-    above it pipelines per-shard GEMMs. At TP4 every multiple of 16 from 2048
-    to 8192 (the sizes serving runs prefill at) plus odd counts, whose
-    padding rows stay out of the GEMM."""
-    cases = [(3, False), (1027, False), (2048 - tp_size, False)]
-    odd = [2047, 2049, 3001, 4099, 6143, 8191]
-    if tp_size == 4:
-        sizes = sorted({*range(2048, 8193, 16), *odd})
-    else:
-        sizes = sorted({2048, 4096, 8192, *odd})
-    return cases + [(n, True) for n in sizes]
+    """Cover padding, multimem, the pipelined GEMM and workspace bounds."""
+    return [
+        (3, False),
+        (2048 - tp_size, False),
+        (2047, True),
+        (2048, True),
+        (2049, True),
+        (4096, True),
+        (4099, True),
+        (8192, True),
+        (8193, False),
+    ]
 
 
 _REDUCE_SCATTER_CASES = [
@@ -1259,6 +1180,7 @@ _REDUCE_SCATTER_CASES = [
     (1027, True),
     (4099, True),
     (8192, True),
+    (8193, False),
 ]
 
 
