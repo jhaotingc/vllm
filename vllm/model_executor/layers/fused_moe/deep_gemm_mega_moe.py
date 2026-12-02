@@ -225,6 +225,7 @@ def check_deep_gemm_mega_moe_supported(
     hidden_size: int,
     intermediate_size: int,
     weight_format: MegaMoEWeightFormat,
+    activation: MegaMoEActivation | None = None,
 ) -> None:
     """Raise unless DeepGEMM MegaMoE can run on `device` with these shapes.
 
@@ -249,6 +250,19 @@ def check_deep_gemm_mega_moe_supported(
             "DeepGEMM MegaMoE requires hidden and intermediate sizes "
             "to be multiples of 128."
         )
+    if (
+        activation is not None
+        and activation.name == "relu2"
+        and (
+            hidden_size % 256 != 0
+            or intermediate_size % 256 != 0
+            or intermediate_size > 8192
+        )
+    ):
+        raise ValueError(
+            "DeepGEMM ReLU² MegaMoE requires hidden and intermediate sizes "
+            "to be multiples of 256 and the intermediate size to be at most 8192."
+        )
 
 
 def check_deep_gemm_mega_moe_kernel_options(
@@ -269,24 +283,33 @@ def check_deep_gemm_mega_moe_kernel_options(
 
     deep_gemm = _import_deep_gemm()
     missing = []
-    inference = getattr(getattr(deep_gemm, "mega_moe", None), "inference", None)
-    if activation.name == "relu2" and "relu2" not in getattr(
-        inference, "_SUPPORTED_ACTIVATIONS", ()
-    ):
+    try:
+        buffer_api = set(signature(deep_gemm.get_symm_buffer_for_mega_moe).parameters)
+    except (AttributeError, TypeError, ValueError):
+        buffer_api = set()
+    has_fp8_fp4_extension = "with_post_expert_norm" in buffer_api
+    if activation.name == "relu2" and not has_fp8_fp4_extension:
         missing.append("the relu2 activation")
     if post_expert_norm:
         try:
             api = set(signature(getattr(deep_gemm, weight_format.kernel)).parameters)
         except (AttributeError, TypeError, ValueError):
             api = set()
-        if not {"post_expert_norm_scales", "post_expert_norm_eps"} <= api:
+        if (
+            not has_fp8_fp4_extension
+            or not {
+                "post_expert_norm_scales",
+                "post_expert_norm_eps",
+            }
+            <= api
+        ):
             missing.append("the post-expert norm")
     if missing:
         raise RuntimeError(
             f"DeepGEMM MegaMoE {weight_format.name} experts need "
             f"{' and '.join(missing)}, which the installed DeepGEMM lacks. "
-            "Install the DeepGEMM build pinned in "
-            "cmake/external_projects/deepgemm.cmake or rebuild the vLLM wheel."
+            "Install a DeepGEMM build with the FP8/FP4 MegaMoE extension, "
+            "or build vLLM with DEEPGEMM_SRC_DIR pointing to that source."
         )
 
 
@@ -387,7 +410,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 current_platform.device_type, torch.accelerator.current_device_index()
             )
         check_deep_gemm_mega_moe_supported(
-            device, hidden_size, intermediate_size, weight_format
+            device, hidden_size, intermediate_size, weight_format, activation
         )
         if weight_format == MEGA_MOE_MXFP4 and current_platform.is_device_capability(
             90, device_id=device.index or 0
@@ -962,6 +985,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             None if self.shared_spec is None else self.shared_spec.dtype,
             self.weight_format.mma_type,
             self.activation.name,
+            self.post_expert_norm_eps is not None,
         )
         symm_buffer = self._symm_buffers.get(key)
         if symm_buffer is None:
@@ -987,6 +1011,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     if self._shared_takes_x_bf16
                     else {}
                 )
+                if self.post_expert_norm_eps is not None:
+                    kwargs["with_post_expert_norm"] = True
                 symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
                     *args,
                     num_shared_experts=self.num_shared_experts,

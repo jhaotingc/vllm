@@ -18,7 +18,11 @@ from torch import nn
 from tests.utils import init_test_distributed_environment, multi_process_parallel
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed.eplb.rebalance_execute import copy_rows
-from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_MXFP4,
@@ -145,9 +149,18 @@ def _fake_deep_gemm(launches: list | None = None, buffers: list | None = None):
         mma_type="fp8xfp4",
         activation="swiglu",
         shared_dtype=None,
+        with_post_expert_norm=False,
     ):
         if buffers is not None:
-            buffers.append((num_shared_experts, mma_type, activation, shared_dtype))
+            buffers.append(
+                (
+                    num_shared_experts,
+                    mma_type,
+                    activation,
+                    shared_dtype,
+                    with_post_expert_norm,
+                )
+            )
         return SimpleNamespace(
             x=torch.empty(4, HIDDEN),
             x_sf=torch.empty(4, 2),
@@ -341,15 +354,15 @@ def test_ergo_slab_load_is_bit_identical_to_online_mxfp8():
 
 
 @pytest.mark.parametrize(
-    ("activations", "kernel_takes_norm", "missing"),
+    ("buffer_takes_norm", "kernel_takes_norm", "missing"),
     [
-        (("swiglu", "relu2"), True, None),
-        (("swiglu",), True, "the relu2 activation"),
-        (("swiglu", "relu2"), False, "the post-expert norm"),
+        (True, True, None),
+        (False, True, "the relu2 activation and the post-expert norm"),
+        (True, False, "the post-expert norm"),
     ],
 )
 def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
-    monkeypatch, activations, kernel_takes_norm, missing
+    monkeypatch, buffer_takes_norm, kernel_takes_norm, missing
 ):
     """A DeepGEMM build without ReLU² or the post-expert norm fails at layer
     construction, naming the build to install."""
@@ -360,10 +373,14 @@ def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
     def old_kernel(y):
         pass
 
+    def buffer(group, with_post_expert_norm=False):
+        pass
+
+    def old_buffer(group):
+        pass
+
     fake = SimpleNamespace(
-        mega_moe=SimpleNamespace(
-            inference=SimpleNamespace(_SUPPORTED_ACTIVATIONS=activations)
-        ),
+        get_symm_buffer_for_mega_moe=buffer if buffer_takes_norm else old_buffer,
         fp8_fp4_mega_moe=fp8_fp4_mega_moe if kernel_takes_norm else old_kernel,
     )
     monkeypatch.setattr("vllm.utils.deep_gemm._import_deep_gemm", lambda: fake)
@@ -374,7 +391,7 @@ def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
     if missing is None:
         _relu2_experts()
         return
-    with pytest.raises(RuntimeError, match=f"need {missing}.*deepgemm.cmake"):
+    with pytest.raises(RuntimeError, match=f"need {missing}.*DEEPGEMM_SRC_DIR"):
         _relu2_experts()
 
 
@@ -573,7 +590,7 @@ def test_relu2_norm_and_shared_expert_reach_the_kernel(monkeypatch, shared):
     if not shared:
         assert kwargs["shared_l1_weights"] is None
         return
-    assert buffers == [(2, "fp8xfp8", "relu2", torch.bfloat16)]
+    assert buffers == [(2, "fp8xfp8", "relu2", torch.bfloat16, True)]
     assert kwargs["shared_l1_weights"] is experts.shared_l1_weight
     assert kwargs["shared_l2_weights"] is experts.shared_l2_weight
     assert kwargs["x_bf16"] is hidden_states
@@ -869,12 +886,11 @@ def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, t
     monkeypatch.setitem(
         sys.modules, GEMM_RS_MODULE, SimpleNamespace(get_gemm_rs_ar=lambda: gemm_rs)
     )
-    monkeypatch.setattr(fusion, "_all_gather_rows", (2048, 8192))
-    monkeypatch.setattr(fusion, "_reduce_scatter_min_rows", 1024)
     wqkv = _StubLinear("wqkv", torch.randn(8, 16).to(torch.bfloat16))
     wo = _StubLinear("wo", torch.randn(16, 8).to(torch.bfloat16))
-    monkeypatch.setitem(fusion._layers, "wqkv", wqkv)
-    monkeypatch.setitem(fusion._layers, "wo", wo)
+    context = ForwardContext(
+        no_compile_layers={"wqkv": wqkv, "wo": wo}, attn_metadata={}, slot_mapping={}
+    )
     # (tokens, all-gather fused, reduce-scatter fused)
     cases = [
         (3, False, False),
@@ -891,10 +907,10 @@ def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, t
         for num_tokens, _, _ in cases:
             before = dict(fused[rank])
             shard = torch.randn(cdiv(num_tokens, tp_size), 16).to(torch.bfloat16)
-            qkv = fusion.sp_all_gather_linear(shard, wqkv, num_tokens)
+            qkv = fusion.sp_all_gather_linear(shard, wqkv, num_tokens, (2048, 8192))
             assert qkv.shape == (num_tokens, 8)
             attn = torch.randn(num_tokens, 8).to(torch.bfloat16)
-            out = fusion.sp_linear_reduce_scatter(attn, wo)
+            out = fusion.sp_linear_reduce_scatter(attn, wo, 1024)
             assert out.shape == (cdiv(num_tokens, tp_size), 16)
             ran.append(
                 (fused[rank]["ag"] > before["ag"], fused[rank]["rs"] > before["rs"])
@@ -902,7 +918,42 @@ def test_projections_fuse_only_within_their_row_bounds(monkeypatch, thread_tp, t
         return ran
 
     want = [(ag, rs) for _, ag, rs in cases]
-    assert group.run(rank_fn) == [want] * tp_size
+    with override_forward_context(context):
+        assert group.run(rank_fn) == [want] * tp_size
+
+
+def test_projection_uses_weights_from_the_active_engine(monkeypatch, dist_init):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    # Only the one-rank identity collective is stubbed.
+    monkeypatch.setattr(common_sp, "sp_all_gather", lambda x: x)
+    monkeypatch.setattr(fusion, "get_tensor_model_parallel_world_size", lambda: 1)
+    contexts = []
+    for value in (1, 2):
+        config = VllmConfig()
+        with set_current_vllm_config(config), torch.device(DEVICE):
+            layer = ReplicatedLinear(4, 2, bias=False, prefix="same.wqkv")
+        layer.weight.data.fill_(value)
+        layer.quant_method.process_weights_after_loading(layer)
+        fusion._register_projection(config, layer)
+        contexts.append(
+            (
+                layer,
+                ForwardContext(
+                    no_compile_layers=config.compilation_config.static_forward_context,
+                    attn_metadata={},
+                    slot_mapping={},
+                ),
+            )
+        )
+
+    # Both engines have a projection with the same prefix.
+    for value, (layer, context) in enumerate(contexts, 1):
+        x = torch.ones(1, 4, device=DEVICE, dtype=layer.weight.dtype)
+        with override_forward_context(context):
+            actual = fusion.sp_all_gather_linear(x, layer, 1, (2, 8))
+        torch.testing.assert_close(actual, torch.full_like(actual, 4 * value))
 
 
 def _fusion_config(
@@ -997,9 +1048,8 @@ def test_projection_fusion_is_opt_in(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
-    fusion.init_projection_fusion(_fusion_config(max_tokens, ubatching), 8192)
-    assert fusion._all_gather_rows == ag_rows
-    assert fusion._reduce_scatter_min_rows == rs_min_rows
+    options = fusion.init_projection_fusion(_fusion_config(max_tokens, ubatching), 8192)
+    assert options == fusion.ProjectionFusion(ag_rows, rs_min_rows)
     assert reserved == ([] if ag_rows is None else [32 << 20])
     asked = (
         "VLLM_ENABLE_GEMM_RS" in env
@@ -1064,10 +1114,12 @@ def _init_fusion_rank(m, tp_size, rank, port):
     m.setenv(AG_ROWS_ENV, "2048")
     m.setenv("VLLM_ENABLE_GEMM_RS", "1")
     m.delenv(RS_ROWS_ENV, raising=False)
-    fusion.init_projection_fusion(_fusion_config(_MAX_TOKENS, tp_size=tp_size), _HIDDEN)
-    assert fusion._all_gather_rows == (2048, _MAX_TOKENS)
-    assert fusion._reduce_scatter_min_rows == 1024
-    with set_current_vllm_config(VllmConfig()), torch.device(device):
+    options = fusion.init_projection_fusion(
+        _fusion_config(_MAX_TOKENS, tp_size=tp_size), _HIDDEN
+    )
+    assert options == fusion.ProjectionFusion((2048, _MAX_TOKENS), 1024)
+    vllm_config = VllmConfig()
+    with set_current_vllm_config(vllm_config), torch.device(device):
         wqkv = ReplicatedLinear(
             _HIDDEN,
             _QKV_OUT // tp_size,
@@ -1085,13 +1137,18 @@ def _init_fusion_rank(m, tp_size, rank, port):
         )
     for layer in (wqkv, wo):
         layer.quant_method.process_weights_after_loading(layer)
-    assert fusion.bind_all_gather_linear(wqkv)
-    assert fusion.bind_linear_reduce_scatter(wo)
+    assert fusion.bind_all_gather_linear(vllm_config, wqkv)
+    assert fusion.bind_linear_reduce_scatter(vllm_config, wo)
     calls = SimpleNamespace(
         ag=_count_calls(m, common_sp, "sp_all_gather_matmul"),
         rs=_count_calls(m, GemmRsAr, "apply"),
     )
-    return device, wqkv, wo, calls
+    context = ForwardContext(
+        no_compile_layers=vllm_config.compilation_config.static_forward_context,
+        attn_metadata={},
+        slot_mapping={},
+    )
+    return device, wqkv, wo, calls, context
 
 
 def _projection_data(device, tp_size, num_tokens, seed):
@@ -1133,7 +1190,7 @@ def _check_all_gather_linear(rank, data, fused, wqkv, calls, bitwise):
     wqkv.weight.data.copy_(data.wqkv)
     shard = data.qkv_input[rank * data.rows : (rank + 1) * data.rows]
     before = calls.ag[0]
-    got = fusion.sp_all_gather_linear(shard, wqkv, data.num_tokens)
+    got = fusion.sp_all_gather_linear(shard, wqkv, data.num_tokens, (2048, _MAX_TOKENS))
     assert calls.ag[0] - before == int(fused)
     gathered = common_sp.sp_all_gather(shard)[: data.num_tokens]
     want, _ = wqkv(gathered)
@@ -1161,7 +1218,7 @@ def _check_linear_reduce_scatter(rank, tp_size, data, fused, wo, calls):
     wo.weight.data.copy_(data.wo[rank])
     x = data.attn[rank]
     before = calls.rs[0]
-    got = fusion.sp_linear_reduce_scatter(x, wo)
+    got = fusion.sp_linear_reduce_scatter(x, wo, 1024)
     assert calls.rs[0] - before == int(fused)
     plain = common_sp.sp_reduce_scatter(wo(x)[0])
     assert got.shape == plain.shape == (data.rows, _HIDDEN)
@@ -1210,8 +1267,10 @@ def _check_graph_replays(rank, tp_size, device, wqkv, wo, calls, num_tokens):
 
     def block(data):
         return (
-            fusion.sp_all_gather_linear(data.qkv_input[shard], wqkv, num_tokens),
-            fusion.sp_linear_reduce_scatter(data.attn[rank], wo),
+            fusion.sp_all_gather_linear(
+                data.qkv_input[shard], wqkv, num_tokens, (2048, _MAX_TOKENS)
+            ),
+            fusion.sp_linear_reduce_scatter(data.attn[rank], wo, 1024),
         )
 
     start = calls.ag[0], calls.rs[0]
@@ -1242,21 +1301,26 @@ def _check_graph_replays(rank, tp_size, device, wqkv, wo, calls, num_tokens):
 @ray.remote(num_gpus=1, max_calls=1)
 def _run_fused_projections(monkeypatch, tp_size, pp_size, rank, port):
     with monkeypatch.context() as m:
-        device, wqkv, wo, calls = _init_fusion_rank(m, tp_size, rank, port)
-        for step in range(2):
-            for num_tokens, fused in _all_gather_cases(tp_size):
-                data = _projection_data(device, tp_size, num_tokens, step + num_tokens)
-                # At TP8 (shard N 1280) cuBLAS picks per-shard GEMMs whose
-                # rows differ from the full-M GEMM's at some sizes (4096).
-                _check_all_gather_linear(
-                    rank, data, fused, wqkv, calls, bitwise=tp_size != 8
-                )
-            for num_tokens, fused in _REDUCE_SCATTER_CASES:
-                data = _projection_data(device, tp_size, num_tokens, step + num_tokens)
-                _check_linear_reduce_scatter(rank, tp_size, data, fused, wo, calls)
-        # The multimem gather and the per-shard pipeline.
-        for num_tokens in (2048, 8192):
-            _check_graph_replays(rank, tp_size, device, wqkv, wo, calls, num_tokens)
+        device, wqkv, wo, calls, context = _init_fusion_rank(m, tp_size, rank, port)
+        with override_forward_context(context):
+            for step in range(2):
+                for num_tokens, fused in _all_gather_cases(tp_size):
+                    data = _projection_data(
+                        device, tp_size, num_tokens, step + num_tokens
+                    )
+                    # At TP8 (shard N 1280) cuBLAS picks per-shard GEMMs whose
+                    # rows differ from the full-M GEMM's at some sizes (4096).
+                    _check_all_gather_linear(
+                        rank, data, fused, wqkv, calls, bitwise=tp_size != 8
+                    )
+                for num_tokens, fused in _REDUCE_SCATTER_CASES:
+                    data = _projection_data(
+                        device, tp_size, num_tokens, step + num_tokens
+                    )
+                    _check_linear_reduce_scatter(rank, tp_size, data, fused, wo, calls)
+            # The multimem gather and the per-shard pipeline.
+            for num_tokens in (2048, 8192):
+                _check_graph_replays(rank, tp_size, device, wqkv, wo, calls, num_tokens)
 
 
 @pytest.mark.skipif(

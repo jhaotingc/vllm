@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -23,6 +23,7 @@ from vllm.models.common.ops.sequence_parallel import (
 
 from ..configs import ErgoConfig
 from .ops.sequence_parallel import (
+    ProjectionFusion,
     bind_all_gather_linear,
     bind_linear_reduce_scatter,
     sp_all_gather_linear,
@@ -35,10 +36,11 @@ class ErgoAttention(nn.Module):
         self,
         config: ErgoConfig,
         layer_id: int,
-        cache_config: CacheConfig | None,
+        vllm_config: VllmConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        sequence_parallel: bool = False,
+        sequence_parallel: bool,
+        fusion: ProjectionFusion,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
@@ -62,10 +64,16 @@ class ErgoAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
-        self.fuses_all_gather = sequence_parallel and bind_all_gather_linear(self.wqkv)
-        self.fuses_reduce_scatter = sequence_parallel and bind_linear_reduce_scatter(
-            self.wo
-        )
+        self.all_gather_rows = None
+        self.reduce_scatter_min_rows = None
+        if fusion.all_gather_rows is not None and bind_all_gather_linear(
+            vllm_config, self.wqkv
+        ):
+            self.all_gather_rows = fusion.all_gather_rows
+        if fusion.reduce_scatter_min_rows is not None and bind_linear_reduce_scatter(
+            vllm_config, self.wo
+        ):
+            self.reduce_scatter_min_rows = fusion.reduce_scatter_min_rows
         self.q_size = self.wqkv.num_heads * self.head_dim
         self.kv_size = self.wqkv.num_kv_heads * self.head_dim
         self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
@@ -93,7 +101,7 @@ class ErgoAttention(nn.Module):
             config.head_dim,
             scale,
             num_kv_heads=self.wqkv.num_kv_heads,
-            cache_config=cache_config,
+            cache_config=vllm_config.cache_config,
             quant_config=quant_config,
             # vLLM's window counts the current token.
             per_layer_sliding_window=config.local_attention_window
@@ -102,10 +110,20 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    @property
+    def fuses_all_gather(self) -> bool:
+        return self.all_gather_rows is not None
+
+    @property
+    def fuses_reduce_scatter(self) -> bool:
+        return self.reduce_scatter_min_rows is not None
+
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """Under sequence parallelism `x` and the output are token shards."""
-        if self.fuses_all_gather:
-            qkv = sp_all_gather_linear(x, self.wqkv, positions.shape[0])
+        if self.all_gather_rows is not None:
+            qkv = sp_all_gather_linear(
+                x, self.wqkv, positions.shape[0], self.all_gather_rows
+            )
         else:
             if self.sequence_parallel:
                 x = opaque_sp_all_gather(x)[: positions.shape[0]]
@@ -126,7 +144,9 @@ class ErgoAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         output = self.attn(q, k, v)
-        if self.fuses_reduce_scatter:
-            return sp_linear_reduce_scatter(output, self.wo)
+        if self.reduce_scatter_min_rows is not None:
+            return sp_linear_reduce_scatter(
+                output, self.wo, self.reduce_scatter_min_rows
+            )
         output, _ = self.wo(output)
         return opaque_sp_reduce_scatter(output) if self.sequence_parallel else output

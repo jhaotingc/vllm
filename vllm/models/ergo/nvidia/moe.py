@@ -75,7 +75,6 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import (
     opaque_sp_all_gather,
     opaque_sp_reduce_scatter,
-    opaque_sp_shard,
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -300,7 +299,6 @@ class ErgoMoE(nn.Module):
         sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
-        self.sequence_parallel = sequence_parallel
         hidden_size = config.hidden_size
         num_experts = config.num_experts
         assert config.moe_intermediate_size is not None
@@ -593,18 +591,7 @@ class ErgoMoE(nn.Module):
         )
 
     def forward_mega_moe(self, x: torch.Tensor) -> torch.Tensor:
-        """Routed plus shared output of the rows of `x`. Under sequence
-        parallelism `x` is this rank's token shard; otherwise, with TP > 1,
-        each rank routes its shard of the replicated `x` and the shards are
-        all-gathered. With TP > 1 the forward context holds the shard's
-        padding mask (`ErgoModel.shard_moe_padding_mask`)."""
-        if self.sequence_parallel or get_tensor_model_parallel_world_size() == 1:
-            return self._forward_mega_moe_local(x)
-        num_tokens = x.shape[0]
-        output = self._forward_mega_moe_local(opaque_sp_shard(x))
-        return opaque_sp_all_gather(output)[:num_tokens]
-
-    def _forward_mega_moe_local(self, x: torch.Tensor) -> torch.Tensor:
+        """Routed plus shared output of this rank's tokens."""
         router_logits, _ = self.gate(x)
         topk_weights, topk_ids = fused_topk_bias(
             hidden_states=x,

@@ -47,7 +47,7 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
-from .ops.sequence_parallel import init_projection_fusion
+from .ops.sequence_parallel import ProjectionFusion, init_projection_fusion
 
 
 def use_sequence_parallel_residual(vllm_config: VllmConfig) -> bool:
@@ -67,6 +67,8 @@ class ErgoDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_id: int,
         prefix: str,
+        sequence_parallel: bool,
+        fusion: ProjectionFusion,
     ) -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -74,15 +76,15 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
-        sequence_parallel = use_sequence_parallel_residual(vllm_config)
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
             layer_id,
-            vllm_config.cache_config,
+            vllm_config,
             linear_quant_config,
             prefix=f"{prefix}.attention",
             sequence_parallel=sequence_parallel,
+            fusion=fusion,
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -173,13 +175,18 @@ class ErgoModel(nn.Module, EagleModelMixin):
             params_dtype=torch.float32,
             prefix=f"{prefix}.embed_tokens",
         )
-        if self.sequence_parallel:
+        fusion = (
             init_projection_fusion(vllm_config, config.hidden_size)
+            if self.sequence_parallel
+            else ProjectionFusion()
+        )
         self.layers = nn.ModuleList(
             ErgoDecoderLayer(
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
+                sequence_parallel=self.sequence_parallel,
+                fusion=fusion,
             )
             for layer_id in range(config.num_hidden_layers)
         )
