@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from functools import lru_cache
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -12,6 +14,9 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -77,6 +82,64 @@ def sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         group_name=get_tp_group().device_group.group_name,
     )
     return outputs[0]
+
+
+class SPAllGatherLinear:
+    """`layer(sp_all_gather(x))[0]` for a column-parallel linear. Shards of
+    at least `min_rows` rows overlap the gather with the GEMM through
+    FlashInfer's prepared Hopper all-gather matmul, which CUDA graphs can
+    capture; it takes an unquantized bf16/fp16 weight without bias.
+
+    Preparing is collective over the TP group and allocates a symmetric
+    scratch for the largest shard of a step, so it runs at the first call
+    outside a CUDA graph capture (the profile run), which every rank makes
+    in the same order. A negative `min_rows` never fuses.
+    """
+
+    def __init__(self, layer: LinearBase, min_rows: int) -> None:
+        self.layer = layer
+        self.min_rows = min_rows
+        config = get_current_vllm_config()
+        max_tokens = max(
+            config.scheduler_config.max_num_batched_tokens,
+            config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        self.max_rows = cdiv(max_tokens, get_tensor_model_parallel_world_size())
+        self.launcher: Callable[[torch.Tensor], torch.Tensor] | None = None
+        self.prepared = min_rows < 0
+
+    def _prepare(self, x: torch.Tensor) -> None:
+        self.prepared = True
+        weight = self.layer.weight
+        if not (
+            current_platform.is_device_capability(90)
+            and isinstance(self.layer.quant_method, UnquantizedLinearMethod)
+            and self.layer.bias is None
+            and x.dtype == weight.dtype
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.ndim == 2
+            and weight.is_contiguous()
+            and weight.shape[0] % 64 == 0
+            and weight.shape[1] % 64 == 0
+            and x.shape[0] <= self.max_rows
+        ):
+            return
+        from flashinfer.comm import prepare_all_gather_matmul
+
+        self.launcher = prepare_all_gather_matmul(
+            x,
+            weight.t(),
+            get_tp_group().device_group,
+            max_rows=self.max_rows,
+        )
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.prepared and not torch.cuda.is_current_stream_capturing():
+            self._prepare(x)
+        if self.launcher is not None and self.min_rows <= x.shape[0] <= self.max_rows:
+            return self.launcher(x.contiguous())
+        output, _ = self.layer(sp_all_gather(x))
+        return output
 
 
 def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:

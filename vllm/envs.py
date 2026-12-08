@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_ERGO_SP_MIN_TOKENS: int = 0
+    VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS: int = -1
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1826,6 +1827,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # least the TP size); smaller steps keep the replicated stream. A negative
     # value never shards.
     "VLLM_ERGO_SP_MIN_TOKENS": lambda: int(os.getenv("VLLM_ERGO_SP_MIN_TOKENS", "0")),
+    # With Ergo's token-sharded stream, shards of at least this many rows per
+    # TP rank fuse the all-gather into the following unquantized GEMM
+    # (FlashInfer's prepared Hopper all-gather matmul). A negative value
+    # never fuses.
+    "VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS", "-1")
+    ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(

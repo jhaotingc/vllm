@@ -8,6 +8,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS
 from vllm.distributed import (
@@ -52,7 +53,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.models.common.ops.sequence_parallel import (
+    SPAllGatherLinear,
+    sp_reduce_scatter,
+)
 from vllm.utils.math_utils import cdiv
 
 from ..configs import ErgoConfig
@@ -102,12 +106,19 @@ class ErgoMLP(nn.Module):
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
+        self.up_sp = (
+            SPAllGatherLinear(self.up, envs.VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS)
+            if sequence_parallel
+            else None
+        )
 
     def forward(self, x: torch.Tensor, sp_active: bool = False) -> torch.Tensor:
         """With `sp_active`, `x` and the output are this rank's token shards."""
         if sp_active:
-            x = sp_all_gather(x)
-        up, _ = self.up(x)
+            assert self.up_sp is not None
+            up = self.up_sp(x)
+        else:
+            up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
         if sp_active:
             return sp_reduce_scatter(output)
@@ -280,6 +291,11 @@ class ErgoMoE(nn.Module):
             prefix=f"{prefix}.shared_down_proj",
         )
         self.shared_act_fn = ReLUSquaredActivation()
+        self.shared_up_sp = (
+            SPAllGatherLinear(self.shared_up_proj, envs.VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS)
+            if sequence_parallel
+            else None
+        )
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -386,8 +402,10 @@ class ErgoMoE(nn.Module):
         """The TP-sharded shared expert before its norm, on the rows of `x`
         (with `sp_active`, on the token shard `x`)."""
         if sp_active:
-            x = sp_all_gather(x)
-        up, _ = self.shared_up_proj(x)
+            assert self.shared_up_sp is not None
+            up = self.shared_up_sp(x)
+        else:
+            up, _ = self.shared_up_proj(x)
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         if sp_active:
             return sp_reduce_scatter(shared)

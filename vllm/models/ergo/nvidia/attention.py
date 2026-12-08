@@ -6,6 +6,7 @@ interleaved RoPE, global layers use no position encoding."""
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -17,7 +18,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.models.common.ops.sequence_parallel import (
+    SPAllGatherLinear,
+    sp_reduce_scatter,
+)
 
 from ..configs import ErgoConfig
 
@@ -55,6 +59,11 @@ class ErgoAttention(nn.Module):
             reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
+        )
+        self.wqkv_sp = (
+            SPAllGatherLinear(self.wqkv, envs.VLLM_ERGO_SP_AG_MATMUL_MIN_ROWS)
+            if sequence_parallel
+            else None
         )
         self.q_size = self.wqkv.num_heads * self.head_dim
         self.kv_size = self.wqkv.num_kv_heads * self.head_dim
@@ -97,9 +106,11 @@ class ErgoAttention(nn.Module):
     ) -> torch.Tensor:
         """With `sp_active`, `x` and the output are this rank's token shards."""
         if sp_active:
+            assert self.wqkv_sp is not None
             # `positions` holds the unpadded length of the gathered batch.
-            x = sp_all_gather(x)[: positions.shape[0]]
-        qkv, _ = self.wqkv(x)
+            qkv = self.wqkv_sp(x)[: positions.shape[0]]
+        else:
+            qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
             qkv,
