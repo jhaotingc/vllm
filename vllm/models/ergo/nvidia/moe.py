@@ -52,6 +52,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.math_utils import cdiv
 
 from ..configs import ErgoConfig
@@ -78,9 +79,13 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
+        """With `sequence_parallel`, `forward` can take and return token
+        shards, so `down` leaves its reduction to `forward`."""
         super().__init__()
         assert config.first_dense_intermediate_size is not None
+        self.sequence_parallel = sequence_parallel
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -92,14 +97,22 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sp_active: bool = False) -> torch.Tensor:
+        """With `sp_active`, `x` and the output are this rank's token shards."""
+        if sp_active:
+            x = sp_all_gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
+        if sp_active:
+            return sp_reduce_scatter(output)
+        if self.sequence_parallel:
+            return tensor_model_parallel_all_reduce(output)
         return output
 
 
@@ -113,7 +126,11 @@ class ErgoMoE(nn.Module):
         vllm_config: VllmConfig,
         config: ErgoConfig,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
+        """With `sequence_parallel` (FlashInfer MoE-EP only), `forward` can
+        take and return token shards: the routed experts run on the shard and
+        the shared expert gathers its input and reduce-scatters its output."""
         super().__init__()
         hidden_size = config.hidden_size
         num_experts = config.num_experts
@@ -178,6 +195,7 @@ class ErgoMoE(nn.Module):
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
         self.tp_experts = moe_parallel.tp_size > 1
+        self.sequence_parallel = sequence_parallel
         if self.tp_experts:
             if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
                 raise NotImplementedError(
@@ -196,9 +214,14 @@ class ErgoMoE(nn.Module):
             and get_tensor_model_parallel_world_size() > 1
             and not self.is_sequence_parallel
         )
+        if sequence_parallel and not self.chunk_routes_over_tp:
+            raise ValueError(
+                "Ergo's token-sharded residual needs FlashInfer MoE-EP experts "
+                "with EP, TP > 1 and no DP."
+            )
         if self.chunk_routes_over_tp:
-            # A rank routes at most its slice of the batch; the kernel sizes
-            # its symmetric workspace by this count.
+            # A rank routes at most its slice (or token shard) of the batch;
+            # the kernel sizes its symmetric workspace by this count.
             routed_experts.moe_config.max_num_tokens = cdiv(
                 routed_experts.moe_config.max_num_tokens,
                 get_tensor_model_parallel_world_size(),
@@ -252,7 +275,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=not (self.tp_experts or sequence_parallel),
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -359,20 +382,33 @@ class ErgoMoE(nn.Module):
             round_routes=True,
         )
 
-    def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
-        """The TP-sharded shared expert before its norm, on the rows of `x`."""
+    def _shared_expert(self, x: torch.Tensor, sp_active: bool) -> torch.Tensor:
+        """The TP-sharded shared expert before its norm, on the rows of `x`
+        (with `sp_active`, on the token shard `x`)."""
+        if sp_active:
+            x = sp_all_gather(x)
         up, _ = self.shared_up_proj(x)
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
+        if sp_active:
+            return sp_reduce_scatter(shared)
+        if self.sequence_parallel:
+            return tensor_model_parallel_all_reduce(shared)
         return shared
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, sp_active: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies."""
-        shared = self._shared_expert(x)
+        which the block boundary applies. With `sp_active`, `x` and both
+        outputs are this rank's token shards."""
+        shared = self._shared_expert(x, sp_active)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
-        chunked = self.is_sequence_parallel or self.chunk_routes_over_tp
+        # A token shard is already this rank's routes.
+        chunked = not sp_active and (
+            self.is_sequence_parallel or self.chunk_routes_over_tp
+        )
         routed_input = sequence_parallel_chunk(x) if chunked else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)

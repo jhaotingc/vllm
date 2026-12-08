@@ -8,6 +8,7 @@ from torch import nn
 
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -16,6 +17,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 
@@ -28,10 +30,14 @@ class ErgoAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
+        """With `sequence_parallel`, `forward` can take and return token
+        shards, so `wo` leaves its reduction to `forward`."""
         super().__init__()
         self.head_dim = config.head_dim
         self.eps = config.rms_norm_eps
+        self.sequence_parallel = sequence_parallel
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
             config.hidden_size,
@@ -46,6 +52,7 @@ class ErgoAttention(nn.Module):
             config.num_attention_heads * config.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
@@ -85,7 +92,13 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, positions: torch.Tensor, x: torch.Tensor, sp_active: bool = False
+    ) -> torch.Tensor:
+        """With `sp_active`, `x` and the output are this rank's token shards."""
+        if sp_active:
+            # `positions` holds the unpadded length of the gathered batch.
+            x = sp_all_gather(x)[: positions.shape[0]]
         qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
@@ -103,4 +116,8 @@ class ErgoAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         output, _ = self.wo(self.attn(q, k, v))
+        if sp_active:
+            return sp_reduce_scatter(output)
+        if self.sequence_parallel:
+            return tensor_model_parallel_all_reduce(output)
         return output
