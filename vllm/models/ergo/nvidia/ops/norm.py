@@ -22,6 +22,8 @@ def _residual_norm_kernel(
     residual_out_ptr,
     next_input_ptr,
     hidden_size,
+    stride_branch,
+    stride_shared,
     eps,
     HAS_SHARED: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -30,9 +32,11 @@ def _residual_norm_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden_size
     offs = row * hidden_size + cols
-    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_branch + cols, mask=mask, other=0.0)
+    branch = branch.to(tl.float32)
     if HAS_SHARED:
-        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        shared = tl.load(shared_ptr + row * stride_shared + cols, mask=mask, other=0.0)
+        shared = shared.to(tl.float32)
         shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0)
         rms = tl.sqrt(tl.sum(shared * shared, axis=0) / hidden_size + eps)
         shared = (shared / rms * shared_scale).to(tl.bfloat16).to(tl.float32)
@@ -82,6 +86,8 @@ def _residual_norm_impl(
         residual_out,
         next_input,
         hidden_size,
+        branch.stride(0),
+        shared.stride(0) if shared is not None else 0,
         eps,
         HAS_SHARED=shared is not None,
         BLOCK=triton.next_power_of_2(hidden_size),
@@ -119,15 +125,17 @@ def residual_norm(
     post_weight + residual_coef * residual`, and the next projection input
     `bf16(rms_norm(residual) * next_weight)`.
 
+    `branch` and `shared` may be row-strided views (unit column stride).
+
     Returns:
         The new fp32 residual and the next projection input in `branch`'s
         dtype.
 
     """
-    assert branch.is_contiguous() and residual.is_contiguous()
-    assert shared is None or shared.is_contiguous()
+    assert branch.stride(-1) == 1 and residual.is_contiguous()
+    assert shared is None or shared.stride(-1) == 1
     residual_out = torch.empty_like(residual)
-    next_input = torch.empty_like(branch)
+    next_input = branch.new_empty(branch.shape)
     torch.ops.vllm.ergo_residual_norm(
         branch,
         shared,
