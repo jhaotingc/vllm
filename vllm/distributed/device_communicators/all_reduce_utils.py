@@ -85,6 +85,7 @@ SYMM_MEM_ALL_REDUCE_MAX_SIZES = {
 # Inclusive per-rank input limit for standalone FlashInfer MNNVL all-reduce.
 # The key is (compute capability, world size, node count).
 FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
+    (90, 8, 1): 2,
     (100, 8, 1): 128,
     (100, 8, 2): 128,
     (103, 4, 1): 80,
