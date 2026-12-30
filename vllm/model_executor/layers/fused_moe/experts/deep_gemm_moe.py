@@ -78,6 +78,24 @@ def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
     return align <= M and N % align == 0 and K % align == 0
 
 
+# On Hopper, experts at most this wide run DeepGEMM only for calls with at least
+# SM90_NARROW_EXPERTS_MIN_M tokens and Triton below. On H200 (256 experts, top-8,
+# hidden 2048, width 512, block-FP8) the whole routed-experts call per layer
+# (quant, permute, both GEMMs, activation, reduce) takes, Triton vs DeepGEMM:
+# 436 vs 468 us at 3,072 tokens, 544 vs 539 us at 4,096 and 1,851 vs 1,592 us
+# at 16,384.
+SM90_NARROW_EXPERTS_MAX_N = 512
+SM90_NARROW_EXPERTS_MIN_M = 4096
+
+
+def sm90_narrow_experts(N: int) -> bool:
+    """Hopper MoE whose experts are at most SM90_NARROW_EXPERTS_MAX_N wide.
+
+    N is the intermediate width after applying the activation.
+    """
+    return N <= SM90_NARROW_EXPERTS_MAX_N and current_platform.is_device_capability(90)
+
+
 def _use_deep_gemm_for_shape(M: int, N: int, K: int) -> bool:
     """N is the intermediate width after applying the activation."""
     if not _valid_deep_gemm_shape(M, N, K):
@@ -95,6 +113,8 @@ def _use_deep_gemm_for_shape(M: int, N: int, K: int) -> bool:
         )
         return False
     if N <= 512:
+        if sm90_narrow_experts(N) and M >= SM90_NARROW_EXPERTS_MIN_M:
+            return True
         logger.debug_once(
             "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
             "This means we will fallback to triton "
@@ -202,11 +222,21 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         )
 
     @property
+    def _sm90_ceil_ue8m0(self) -> bool:
+        # Hopper with E8M0: fp32 activation scales rounded up to powers of two.
+        return (
+            current_platform.is_device_capability_family(90)
+            and DeepGemmQuantScaleFMT.from_oracle()
+            == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
+        )
+
+    @property
     def expects_unquantized_inputs(self) -> bool:
-        # Mirror the NoDPEP branch of maybe_make_prepare_finalize.
+        # Mirror the NoDPEP branch of maybe_make_prepare_finalize. The
+        # activation quant then runs in the permute's scatter (UE8M0 scales).
         par = self.moe_config.moe_parallel_config
         return (
-            self._sm100_ue8m0
+            (self._sm100_ue8m0 or self._sm90_ceil_ue8m0)
             and not self.mxfp8
             and self.block_shape == [128, 128]
             and self.moe_config.in_dtype in (torch.bfloat16, torch.float16)
@@ -493,6 +523,12 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 block_size=self.block_shape[1] if self.mxfp8 else None,
                 use_psum_layout=use_psum_layout,
                 pack_fp32_ue8m0=sm100_ue8m0
+                and not self.mxfp8
+                and self.block_shape == [128, 128]
+                and (a1q_scale is None or a1q_scale.dtype == torch.float32),
+                # SM90 reads fp32 scales; write them in its MN-major layout so
+                # the grouped GEMM needs no transpose.
+                fp32_mn_major_scales=current_platform.is_device_capability_family(90)
                 and not self.mxfp8
                 and self.block_shape == [128, 128]
                 and (a1q_scale is None or a1q_scale.dtype == torch.float32),

@@ -6,6 +6,8 @@ Covers bf16, head dim 128, width-4 conv without bias, and SiLU; callers fall
 back to `causal_conv1d_fn` + `fused_post_conv_prep` otherwise.
 """
 
+import functools
+
 import torch
 
 from vllm._custom_ops import gdn_prefill_conv as _gdn_conv_cpp
@@ -13,6 +15,14 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 _STATE_LEN = 3  # width-4 taps
+
+
+@functools.cache
+def _op_available() -> bool:
+    # Older precompiled extensions may lack the op. The answer is fixed for the
+    # process, and looking the op up costs host time in every GDN layer of
+    # every prefill step.
+    return current_platform.is_cuda() and hasattr(torch.ops._C, "gdn_prefill_conv")
 
 
 def gdn_prefill_conv_supported(
@@ -25,9 +35,7 @@ def gdn_prefill_conv_supported(
     """Whether the kernel covers these tensors. Bias and activation are checked
     by the caller."""
     return (
-        current_platform.is_cuda()
-        # older precompiled extensions may lack the op
-        and hasattr(torch.ops._C, "gdn_prefill_conv")
+        _op_available()
         and x.is_cuda
         and x.dim() == 2
         and x.stride(1) == 1

@@ -205,6 +205,12 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    # FlashInfer prefill: (prefill_state_indices, rows read, rows written). They
+    # are the same for every layer of a KV cache group, so the group's first
+    # layer derives them and the others reuse them.
+    flashinfer_prefill_state_rows: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None
     aiter_prefill_metadata: object | None = None
 
     # The following attributes are for triton implementation of causal_conv1d

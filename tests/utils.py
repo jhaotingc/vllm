@@ -2370,9 +2370,13 @@ class TestFP8Layer(torch.nn.Module):
         is_block_wise = act_scale_desc.group_shape.is_per_group()
         if is_block_wise:
             block_size = weight_scale_desc.group_shape.col
-            weight_scale_shape = weight_shape[0] // block_size
+            # One scale per block of the (out_features, in_features) weight.
+            weight_scale_shape = (
+                weight_shape[0] // block_size,
+                weight_shape[1] // block_size,
+            )
             self.weight_scale_inv = torch.rand(
-                (weight_scale_shape, weight_scale_shape),
+                weight_scale_shape,
                 dtype=torch.float32,
                 device=device,
             )

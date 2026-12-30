@@ -186,6 +186,14 @@ class ModelState(ABC):
     ) -> None:
         return None
 
+    def check_fault(self) -> None:
+        """Raise if a kernel of the step whose outputs were just copied gave
+        up (e.g. a bounded wait that expired), so its outputs are not valid.
+        Called once per step, after the output copy has synchronized and
+        before any of the step's tokens is returned; also when that
+        synchronize raises, since a kernel that gave up may then trap."""
+        return None
+
     @abstractmethod
     def prepare_inputs_embeds(
         self,

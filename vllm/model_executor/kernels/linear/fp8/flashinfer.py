@@ -8,12 +8,18 @@ import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fusion.quant_activation import (
+    GroupScaleRule,
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
@@ -181,6 +187,61 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
         super().__init__(config)
         self.base: FlashInferFp8BlockLinearKernel
         self.fallback: DeepGemmFp8BlockLinearKernel
+        # On SM90 the DeepGEMM branch reads FP8 activations with fp32 1x128
+        # scales, so a producer that follows input_group_scale_rule may
+        # quantize for it, bit-exact with the kernel quantizing its bf16 input
+        # itself. The FlashInfer branch keeps reading bf16.
+        self._input_quant_key = (
+            kFp8Dynamic128Sym
+            if current_platform.is_device_capability(90)
+            and is_flashinfer_fp8_blockscale_gemm_supported()
+            and self.weight_group_shape.col == 128
+            else None
+        )
+
+    def input_quant_key(self) -> QuantKey | None:
+        return getattr(self, "_input_quant_key", None)
+
+    def input_group_scale_rule(self) -> GroupScaleRule | None:
+        """FP8 for the DeepGEMM branch (per_token_group_quant_fp8's scales,
+        UE8M0 under E8M0); the bf16 activation below the FlashInfer branch's
+        row limit, which it quantizes itself (its route and quantization
+        depend on the FlashInfer version and the GEMM shape)."""
+        if self.input_quant_key() is None:
+            return None
+        return GroupScaleRule(
+            min_rows=0 if envs.VLLM_BATCH_INVARIANT else _FLASHINFER_MAX_M + 1,
+            ue8m0=self.fallback.use_deep_gemm_e8m0,
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is None:
+            return super().apply_weights(layer, x, bias, **kwargs)
+        # Produced by input_group_scale_rule: FP8 from _FLASHINFER_MAX_M + 1
+        # rows on, the unquantized activation below.
+        qa = qa.flatten()
+        params = self._get_layer_params(layer)
+        weight = params.weight
+        output = _dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_op(
+            qa.data,
+            qa.scale,
+            qa.unquantized,
+            weight,
+            params.block_scale,
+            self.fallback.use_deep_gemm_e8m0,
+        )
+        if bias is not None:
+            output = output + bias
+        return output.to(dtype=self.config.out_dtype).view(
+            *qa.orig_shape[:-1], weight.shape[0]
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         # DeepGEMM need post-processing; both kernels share the same
@@ -236,6 +297,11 @@ direct_register_custom_op(
 _flashinfer_fp8_blockscale_gemm_op = eager_bypass_custom_op(
     "flashinfer_fp8_blockscale_gemm", _flashinfer_fp8_blockscale_gemm_impl
 )
+
+
+# The dynamic kernel runs FlashInfer's swapAB GEMM up to this many rows and
+# DeepGEMM above.
+_FLASHINFER_MAX_M = 31
 
 
 def _dynamic_flashinfer_deepgemm_blockscale_gemm_impl(
@@ -311,7 +377,7 @@ def _dynamic_flashinfer_deepgemm_blockscale_gemm_impl(
     if envs.VLLM_BATCH_INVARIANT:
         return run_deepgemm(input, weight, weight_scale)
 
-    condition = input.shape[0] < 32
+    condition = input.shape[0] <= _FLASHINFER_MAX_M
 
     # PyTorch's torch.compile cannot handle input-dependent control flow in standard
     # Python conditionals. torch.cond() explicitly registers both code paths in the
@@ -347,6 +413,72 @@ direct_register_custom_op(
 _dynamic_flashinfer_deepgemm_blockscale_gemm_op = eager_bypass_custom_op(
     "dynamic_flashinfer_deepgemm_blockscale_gemm",
     _dynamic_flashinfer_deepgemm_blockscale_gemm_impl,
+)
+
+
+def _dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_impl(
+    input: torch.Tensor,
+    input_scale: torch.Tensor,
+    input_unquantized: torch.Tensor | None,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    use_deep_gemm_e8m0: bool,
+) -> torch.Tensor:
+    """dynamic_flashinfer_deepgemm_blockscale_gemm on an activation its
+    producer prepared by the kernel's GroupScaleRule: from
+    _FLASHINFER_MAX_M + 1 rows on, FP8 (M, K) with fp32 1x128 scales
+    (M, K // 128), column-major with a TMA-aligned column stride, which
+    DeepGEMM reads as they are; below, `input_unquantized` (M, K), on which
+    the bf16-input op runs as for an unfused producer. Either way the output
+    is bit-exact with the bf16-input op on the unquantized activation.
+
+    Dynamo traces only the registered op (eager_bypass_custom_op), so this
+    runs eagerly and branches in Python: input_unquantized has
+    min(M, _FLASHINFER_MAX_M) rows, so only the branch taken has an (M, N)
+    output, which torch.cond would reject."""
+    if (
+        not envs.VLLM_BATCH_INVARIANT
+        and input_unquantized is not None
+        and input.shape[0] <= _FLASHINFER_MAX_M
+    ):
+        return _dynamic_flashinfer_deepgemm_blockscale_gemm_impl(
+            input_unquantized, weight, weight_scale, 128, use_deep_gemm_e8m0
+        )
+    output = torch.empty(
+        (input.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=input.device
+    )
+    fp8_gemm_nt(
+        (input, input_scale),
+        (weight, weight_scale),
+        output,
+        is_deep_gemm_e8m0_used=use_deep_gemm_e8m0,
+    )
+    return output
+
+
+def _dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_fake(
+    input: torch.Tensor,
+    input_scale: torch.Tensor,
+    input_unquantized: torch.Tensor | None,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    use_deep_gemm_e8m0: bool,
+) -> torch.Tensor:
+    return torch.empty(
+        input.shape[0], weight.shape[0], dtype=torch.bfloat16, device=input.device
+    )
+
+
+direct_register_custom_op(
+    "dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input",
+    _dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_impl,
+    fake_impl=_dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_fake,
+    # The scales' column-major strides are part of the contract.
+    tags=(torch.Tag.needs_exact_strides,),
+)
+_dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_op = eager_bypass_custom_op(
+    "dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input",
+    _dynamic_flashinfer_deepgemm_blockscale_gemm_fp8_input_impl,
 )
 
 

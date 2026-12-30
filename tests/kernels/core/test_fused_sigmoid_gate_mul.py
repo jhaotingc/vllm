@@ -4,7 +4,10 @@
 import pytest
 import torch
 
-from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+from vllm.kernels.triton.fused_sigmoid_gate_mul import (
+    fused_sigmoid_gate_mul,
+    row_sigmoid_gate_mul,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -188,3 +191,126 @@ def test_fused_sigmoid_gate_mul_block_fp8_matches_chain(shape, strided_gate, dty
     dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
+
+
+# Rules of the dynamic FlashInfer/DeepGEMM block-FP8 linear: unquantized
+# below 32 rows (FlashInfer), then FP8 with or without UE8M0 (DeepGEMM); FP8
+# at every row count under batch invariance.
+_RULES = {"fi32_ue8m0": (32, True), "fi32": (32, False), "dg_ue8m0": (0, True)}
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="FP8 (e4m3fn) output requires NVIDIA SM89+",
+)
+@pytest.mark.parametrize("num_tokens", [1, 7, 31, 32, 37, 300])
+@pytest.mark.parametrize("rule", list(_RULES))
+@torch.inference_mode()
+def test_fused_sigmoid_gate_mul_block_fp8_scale_rule(num_tokens, rule):
+    """With a GroupScaleRule, from rule.min_rows tokens on the group-128 FP8
+    output equals the bf16 output quantized as the consumer would quantize
+    it, bit for bit, with a TMA-aligned scale column stride; below, the
+    unquantized output equals the bf16 output, bit for bit."""
+    from tests.kernels.quant_utils import group_scale_rule_quant
+    from vllm.model_executor.layers.fusion.quant_activation import GroupScaleRule
+
+    rule = GroupScaleRule(*_RULES[rule])
+    generator = torch.Generator(device="cuda").manual_seed(num_tokens)
+    shape = (num_tokens, 4096)
+    x = torch.randn(shape, generator=generator, dtype=torch.bfloat16, device="cuda")
+    x[: min(2, num_tokens), :128] = 0  # all-zero groups: the 1e-10 floor
+    gate = torch.randn(shape, generator=generator, dtype=torch.bfloat16, device="cuda")
+    unquantized = None
+    if rule.min_rows > 0:
+        unquantized = torch.full(
+            (rule.unquantized_rows(num_tokens), shape[1]),
+            float("nan"),
+            dtype=x.dtype,
+            device=x.device,
+        )
+    q, scale = fused_sigmoid_gate_mul(
+        x,
+        gate,
+        key=kFp8Dynamic128Sym,
+        group_scale_rule=rule,
+        unquantized_out=unquantized,
+    )
+    ref = fused_sigmoid_gate_mul(x, gate)[0]
+    assert scale.stride() == (1, (num_tokens + 3) // 4 * 4)
+    if num_tokens < rule.min_rows:
+        assert torch.equal(unquantized.view(torch.int16), ref.view(torch.int16))
+        return
+    ref_q, ref_scale, _ = group_scale_rule_quant(ref, rule)
+    assert torch.equal(scale, ref_scale)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+    if unquantized is not None:
+        assert torch.isnan(unquantized).all()  # not written from min_rows on
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_row_sigmoid_gate_mul_every_gate_value(dtype):
+    """`row_sigmoid_gate_mul(x, gate)` equals `torch.sigmoid(gate) * x` bit
+    for bit, for every 16-bit gate value (NaN gates excluded)."""
+    gate = (
+        torch.arange(-32768, 32768, dtype=torch.int32, device="cuda")
+        .to(torch.int16)
+        .view(dtype)
+        .reshape(-1, 1)
+    )
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(
+        (gate.shape[0], 384), generator=generator, dtype=torch.float32, device="cuda"
+    ).to(dtype)
+    x[:, 0] = 1.0  # the rounded sigmoid itself
+    result = row_sigmoid_gate_mul(x, gate)
+    reference = torch.sigmoid(gate) * x
+    ok = ~torch.isnan(gate.float()).reshape(-1)
+    assert torch.equal(result[ok].view(torch.int16), reference[ok].view(torch.int16))
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("hidden", [2048, 3584, 4096, 7168])
+@pytest.mark.parametrize("num_tokens", [0, 1, 7, 33, 1023])
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_row_sigmoid_gate_mul_shapes(dtype, hidden, num_tokens, strided):
+    """Bit-exact with the eager expression at the hidden sizes of the models
+    whose shared experts use a sigmoid gate, at odd token counts, and with a
+    row-strided input and a gate that is a column of a wider tensor."""
+    generator = torch.Generator(device="cuda").manual_seed(hidden + num_tokens)
+    width = hidden + 128 if strided else hidden
+    x = torch.randn(
+        (num_tokens, width), generator=generator, dtype=torch.float32, device="cuda"
+    ).to(dtype)[:, :hidden]
+    gate = (
+        4
+        * torch.randn(
+            (num_tokens, 2 if strided else 1),
+            generator=generator,
+            dtype=torch.float32,
+            device="cuda",
+        ).to(dtype)
+    )[:, :1]
+    result = row_sigmoid_gate_mul(x, gate)
+    reference = torch.sigmoid(gate) * x
+    assert result.shape == reference.shape
+    assert torch.equal(result.view(torch.int16), reference.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "x_shape, gate_shape",
+    [((8, 256), (8, 256)), ((8, 256), (8, 1)), ((4, 2, 64), (4, 2, 1))],
+)
+@torch.inference_mode()
+def test_row_sigmoid_gate_mul_fallback(x_shape, gate_shape):
+    """Shapes other than (num_tokens, hidden) x (num_tokens, 1), and CPU
+    tensors, take the eager expression."""
+    x = torch.randn(x_shape, dtype=torch.float32)
+    gate = torch.randn(gate_shape, dtype=torch.float32)
+    torch.testing.assert_close(
+        row_sigmoid_gate_mul(x, gate), torch.sigmoid(gate) * x, atol=0, rtol=0
+    )

@@ -428,6 +428,75 @@ def test_w8a8_block_fp8_clamp_skips_fused_silu_quant(
     )
 
 
+@pytest.mark.skipif(
+    not is_deep_gemm_e8m0_used(), reason="Requires DeepGEMM with UE8M0 scales"
+)
+@pytest.mark.parametrize(
+    ("M", "N", "K", "E", "topk"),
+    [
+        (7, 128, 256, 8, 2),
+        (83, 512, 2048, 64, 8),
+        (2048, 512, 2048, 64, 8),
+        (512, 1024, 512, 16, 4),
+    ],
+)
+@torch.inference_mode()
+def test_w8a8_block_fp8_ue8m0_fused_silu_quant_matches_unfused(
+    M, N, K, E, topk, monkeypatch, workspace_init
+):
+    """With UE8M0 activation scales, the fused SiLU-mul + quant kernel gives the
+    same output bits as the activation followed by moe_kernel_quantize_input."""
+    torch.manual_seed(0)
+    a = torch.randn((M, K), dtype=torch.bfloat16) / 10
+    score = torch.randn((M, E), dtype=torch.bfloat16)
+    w1, w2, quant_config = make_test_quant_config(
+        E, N, K, torch.bfloat16, current_platform.fp8_dtype(), block_shape=[128, 128]
+    )
+    m_fused_moe = modular_triton_fused_moe(make_dummy_moe_config(), quant_config)
+    triton_experts = m_fused_moe.fused_experts
+    assert isinstance(triton_experts, triton_moe.TritonExperts)
+    topk_weights, topk_ids, _ = fused_topk(a, score.float(), topk, False)
+
+    fused_op = triton_moe.silu_mul_per_token_group_quant_fp8_colmajor
+    fused_calls = 0
+
+    def counting_fused_op(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return fused_op(*args, **kwargs)
+
+    def unfused_op(x, use_ue8m0, group_size, column_major_scales):
+        assert use_ue8m0 and group_size == 128 and not column_major_scales
+        act = torch.empty((x.size(0), x.size(1) // 2), dtype=x.dtype)
+        triton_experts.activation(MoEActivation.SILU, act, x)
+        return triton_moe.moe_kernel_quantize_input(
+            act, None, current_platform.fp8_dtype(), False, [128, 128]
+        )
+
+    def run():
+        return m_fused_moe.apply(
+            a,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            apply_router_weight_on_input=False,
+            expert_map=None,
+            global_num_experts=E,
+        )
+
+    op_name = "silu_mul_per_token_group_quant_fp8_colmajor"
+    with set_current_vllm_config(vllm_config):
+        monkeypatch.setattr(triton_moe, op_name, counting_fused_op)
+        fused_out = run()
+        monkeypatch.setattr(triton_moe, op_name, unfused_op)
+        unfused_out = run()
+
+    assert fused_calls > 0
+    assert torch.equal(fused_out, unfused_out)
+
+
 @pytest.mark.parametrize(("M", "N", "K"), [(83, 512, 512), (2048, 4608, 512)])
 @pytest.mark.parametrize("topk", [2, 6])
 @pytest.mark.parametrize("ep_size", [2, 4])

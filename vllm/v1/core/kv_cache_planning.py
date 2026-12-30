@@ -295,6 +295,27 @@ def unify_kv_cache_spec_page_size(
     return new_layer_configs
 
 
+# Share of a model's layers that padding may add when a single-layer draft
+# bucket would otherwise set the KV cache group size to 1 (vLLM #77390).
+_PADDING_BUDGET = 0.1
+
+
+def _group_size_within_padding_budget(num_layers: Sequence[int]) -> int:
+    """The group size giving the fewest KV cache groups whose padding layers stay
+    within `_PADDING_BUDGET` of all layers. Ties go to less padding, then to the
+    larger size. Size 1 needs no padding, so some size always fits."""
+    budget = sum(num_layers) * _PADDING_BUDGET
+    best_size, best_rank = 1, None
+    for size in range(1, max(num_layers) + 1):
+        padding = sum(-n % size for n in num_layers)
+        if padding > budget:
+            continue
+        rank = (sum(cdiv(n, size) for n in num_layers), padding, -size)
+        if best_rank is None or rank < best_rank:
+            best_size, best_rank = size, rank
+    return best_size
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -401,6 +422,23 @@ def _get_kv_cache_groups_uniform_page_size(
         # layers while accommodating speculative decoding drafters that add
         # extra layers to one attention type.
         group_size = max_num_layers
+    # A single-layer draft-only bucket (e.g. a DFlash drafter's full-attention
+    # layer) sets the group size to 1 above. Next to Mamba layers, that puts
+    # every Mamba layer in its own group: each group adds a block table and
+    # per-step scheduling and metadata work, while Mamba layers hold the same
+    # memory however they are grouped. Take instead the size with the fewest
+    # groups whose padding layers, which cost KV memory, stay within
+    # `_PADDING_BUDGET` of all layers.
+    if any(
+        len(layers) == 1 and layer_configs[layers[0]].is_draft
+        for layers in sizing_buckets
+    ) and any(
+        issubclass(layer_configs[layers[0]].manager_cls, MambaManager)
+        for layers in sizing_buckets
+    ):
+        group_size = _group_size_within_padding_budget(
+            [len(layers) for layers in sizing_buckets]
+        )
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size

@@ -231,3 +231,63 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(
     untouched = [i for i in range(num_blocks) if i not in written]
     assert not ssm_state[[i for i in untouched if i not in prefill_slots]].any()
     assert not conv_state[untouched].any()
+
+
+def test_flashinfer_prefill_state_rows_are_shared_by_a_kv_cache_group(monkeypatch):
+    """The layers of one KV cache group reuse the rows the first one derives;
+    metadata with other state indices (another group) derives its own."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    rows = []
+
+    def fake_fi_chunk_gated_delta_rule(**kwargs):
+        rows.append((kwargs["state_indices"], kwargs["output_state_indices"]))
+        return kwargs["q"], None
+
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "fi_chunk_gated_delta_rule",
+        fake_fi_chunk_gated_delta_rule,
+    )
+    metadata = GDNAttentionMetadata(
+        num_prefills=3,
+        num_prefill_tokens=6,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=6,
+        prefill_query_start_loc=torch.tensor([0, 2, 4, 6], dtype=torch.int32),
+        prefill_state_indices=torch.tensor([11, NULL_BLOCK_ID, 13], dtype=torch.int32),
+        prefill_has_initial_state=torch.tensor([True, False, False]),
+    )
+    other_group = replace(
+        metadata,
+        prefill_state_indices=torch.tensor([12, 14, NULL_BLOCK_ID], dtype=torch.int32),
+    )
+    x = torch.zeros(1, 6, 1, 2)
+
+    for m in (metadata, metadata, other_group):
+        qwen_gdn_linear_attn.QwenGatedDeltaNetAttention._forward_flashinfer_prefill(
+            SimpleNamespace(),
+            x,
+            x,
+            x,
+            x[..., 0],
+            x[..., 0],
+            m,
+            ssm_state=torch.zeros(16, 1, 2, 2),
+            conv_state=torch.zeros(16, 2, 3),
+            conv_input=None,
+            output=None,
+        )
+
+    (read, write), (read_again, write_again), (other_read, other_write) = rows
+    assert read_again is read and write_again is write
+    assert read.tolist() == [11, -1, -1] and write.tolist() == [11, -1, 13]
+    assert other_read.tolist() == [12, -1, -1]
+    assert other_write.tolist() == [12, 14, -1]

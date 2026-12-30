@@ -282,6 +282,13 @@ _BA_PROJ_OVERLAP_MAX_TOKENS = 256
 # FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
 # Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
 _FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
+
+
+@functools.cache
+def _num_compute_units(device_index: int) -> int:
+    return current_platform.num_compute_units(device_index)
+
+
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
@@ -3063,7 +3070,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             not envs.VLLM_BATCH_INVARIANT
             and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
             and attn_metadata.num_prefills * v.shape[-2]
-            < current_platform.num_compute_units(v.device.index)
+            < _num_compute_units(v.device.index)
             and (plan is None or plan.slots is None)
         )
         if use_cp:
@@ -3078,11 +3085,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             # A fresh sequence reads row -1, the zero state. Dummy rows point at
             # the null block, which must stay clean: they write row -1, i.e.
-            # nothing.
-            read_indices = torch.where(has_initial_state, state_indices, -1)
-            write_indices = state_indices.masked_fill(
-                state_indices == NULL_BLOCK_ID, -1
-            )
+            # nothing. Every layer of the KV cache group has the same rows, so
+            # the first one derives them for the rest.
+            rows = attn_metadata.flashinfer_prefill_state_rows
+            if rows is None or rows[0] is not attn_metadata.prefill_state_indices:
+                rows = (
+                    attn_metadata.prefill_state_indices,
+                    torch.where(has_initial_state, state_indices, -1),
+                    state_indices.masked_fill(state_indices == NULL_BLOCK_ID, -1),
+                )
+                attn_metadata.flashinfer_prefill_state_rows = rows
+            _, read_indices, write_indices = rows
         state_checkpoints = None
         if plan is not None:
             (state_checkpoints,) = current_workspace_manager().get_simultaneous(

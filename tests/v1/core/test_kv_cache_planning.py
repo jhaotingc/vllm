@@ -1726,6 +1726,65 @@ def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     assert len(groups) == 63
 
 
+def test_group_size_within_padding_budget():
+    # 41 layers allow 4 padding layers: size 5 pads the single layer to 5.
+    assert kv_cache_planning._group_size_within_padding_budget([30, 10, 1]) == 5
+    assert kv_cache_planning._group_size_within_padding_budget([30, 1]) == 3
+    assert kv_cache_planning._group_size_within_padding_budget([12, 12]) == 12
+    assert kv_cache_planning._group_size_within_padding_budget([1]) == 1
+
+
+def _mamba_hybrid_specs(drafter: str | None) -> dict[str, KVCacheLayerConfig]:
+    """Qwen3.5-like target: 30 Mamba and 10 full-attention layers with equal
+    pages. "mtp" adds one draft layer with the target's attention spec; "dflash"
+    adds five windowed draft layers and one full-attention draft layer whose
+    different block size gives it a bucket of its own."""
+    attn = new_kv_cache_spec()
+    mamba = new_mamba_spec()
+    assert attn.page_size_bytes == mamba.page_size_bytes
+    specs = {
+        f"target.{i}": full_layer(attn) if i % 4 == 3 else mamba_layer(mamba)
+        for i in range(40)
+    }
+    if drafter == "mtp":
+        specs["draft.0.attn"] = replace(full_layer(attn), is_draft=True)
+    elif drafter == "dflash":
+        for i in range(5):
+            specs[f"draft.{i}.attn"] = replace(
+                DFlashSlidingWindowManager.layer_config(
+                    attn,
+                    sliding_window=128,
+                    num_speculative_tokens=7,
+                    num_lookahead_tokens=7,
+                ),
+                is_draft=True,
+            )
+        draft_attn = new_kv_cache_spec(block_size=8, num_kv_heads=4)
+        assert draft_attn.page_size_bytes == attn.page_size_bytes
+        specs["draft.5.attn"] = replace(full_layer(draft_attn), is_draft=True)
+    return specs
+
+
+@pytest.mark.parametrize(
+    ("drafter", "group_sizes"),
+    [
+        (None, [10, 10, 10, 10]),
+        ("mtp", [10, 10, 10, 11]),
+        # Size 5 (padding 4 of 41 layers) instead of one group per layer.
+        ("dflash", [1] + [5] * 9),
+    ],
+)
+def test_single_layer_draft_bucket_next_to_mamba_groups_within_budget(
+    drafter, group_sizes
+):
+    specs = _mamba_hybrid_specs(drafter)
+
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+
+    assert sorted(len(g.layer_names) for g in groups) == group_sizes
+    assert {name for g in groups for name in g.layer_names} == set(specs)
+
+
 @pytest.mark.parametrize("draft_dcp_sharded", [True, False])
 def test_windowed_dspark_draft_keeps_its_dcp_layout(draft_dcp_sharded):
     """A windowed DSpark draft next to a sparse MLA target gets its own group,

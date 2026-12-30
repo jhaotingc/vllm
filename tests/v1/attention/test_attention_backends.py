@@ -2846,3 +2846,163 @@ def test_non_causal_backend_correctness(
             causal=False,
             block_size=128,
         )
+
+
+# Decode-first batches (the order the model runner builds) whose decodes carry
+# 1 + 3 tokens, as with 3 speculative tokens; a 2-token short extend counts as a
+# decode too.
+FA_SPLIT_BATCH_SPECS = {
+    "spec_decode": BatchSpec(seq_lens=[64, 96, 128, 160], query_lens=[4, 4, 4, 4]),
+    "spec_prefill": BatchSpec(seq_lens=[64, 96, 128, 160], query_lens=[24, 24, 40, 40]),
+    "mixed_spec_small": BatchSpec(seq_lens=[32, 40, 48, 56], query_lens=[4, 4, 9, 9]),
+    "mixed_spec_medium": BatchSpec(
+        seq_lens=[512, 1024, 2048, 512, 1024, 2048],
+        query_lens=[4, 4, 2, 37, 37, 300],
+    ),
+    "mixed_spec_large": BatchSpec(
+        seq_lens=[2048] * 16 + [4096, 3000],
+        query_lens=[4] * 16 + [1024, 3000],
+    ),
+}
+
+
+@pytest.mark.parametrize("batch_spec_name", list(FA_SPLIT_BATCH_SPECS))
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_flash_attn_split_mixed_batch_correctness(
+    default_vllm_config, batch_spec_name: str, kv_cache_dtype: str
+):
+    """FLASH_ATTN on batches whose speculative decodes the FA4 path runs as a
+    separate call, against the reference."""
+
+    def causal_mask_mod(
+        b: torch.Tensor,
+        h: torch.Tensor,
+        q_idx: torch.Tensor,
+        kv_idx: torch.Tensor,
+        *,
+        context_len: int,
+    ):
+        return (q_idx + context_len) >= kv_idx
+
+    _test_backend_correctness(
+        FA_SPLIT_BATCH_SPECS[batch_spec_name],
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASH_ATTN],
+        causal_mask_mod,
+        kv_cache_dtype=kv_cache_dtype,
+        num_speculative_tokens=3,
+    )
+
+
+def _fa4_selected_for_fp8_cache() -> bool:
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+
+    return current_platform.is_cuda() and (
+        get_flash_attn_version(head_size=128, fp8_kv_cache=True) == 4
+    )
+
+
+def _build_flash_attn_metadata(
+    batch_spec: BatchSpec,
+    num_speculative_tokens: int,
+    cudagraph_mode,
+    max_cudagraph_capture_size: int = 512,
+):
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+
+    vllm_config = create_vllm_config(
+        max_model_len=max(batch_spec.seq_lens), num_gpu_blocks=8192
+    )
+    if num_speculative_tokens:
+        vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    vllm_config.compilation_config.cudagraph_mode = cudagraph_mode
+    vllm_config.compilation_config.max_cudagraph_capture_size = (
+        max_cudagraph_capture_size
+    )
+    # An FP8 cache selects FA4 on Hopper as well as on Blackwell.
+    vllm_config.cache_config.cache_dtype = "fp8"
+    device = torch.device("cuda:0")
+    builder = FlashAttentionMetadataBuilder(
+        create_standard_kv_cache_spec(vllm_config), ["layer0"], vllm_config, device
+    )
+    common = create_common_attn_metadata(
+        batch_spec, vllm_config.cache_config.block_size, device
+    )
+    return builder.build(common_prefix_len=0, common_attn_metadata=common), common
+
+
+@pytest.mark.parametrize(
+    "batch_spec,num_speculative_tokens,expected",
+    [
+        (BATCH_SPECS["mixed_small"], 0, (2, 2)),
+        (BATCH_SPECS["mixed_medium"], 0, (3, 3)),
+        (FA_SPLIT_BATCH_SPECS["mixed_spec_small"], 3, (2, 8)),
+        (FA_SPLIT_BATCH_SPECS["mixed_spec_medium"], 3, (3, 10)),
+        (FA_SPLIT_BATCH_SPECS["mixed_spec_large"], 3, (16, 64)),
+        (FA_SPLIT_BATCH_SPECS["spec_decode"], 3, (0, 0)),
+        (FA_SPLIT_BATCH_SPECS["spec_prefill"], 3, (0, 0)),
+    ],
+)
+def test_flash_attn_split_mixed_batch_metadata(
+    default_vllm_config,
+    batch_spec: BatchSpec,
+    num_speculative_tokens: int,
+    expected: tuple[int, int],
+):
+    """FA4 splits a mixed batch's leading decodes (1 + k tokens each with
+    speculative decoding) off, and leaves pure decode or prefill batches whole."""
+    from vllm.config import CUDAGraphMode
+
+    if not _fa4_selected_for_fp8_cache():
+        pytest.skip("The speculative mixed-batch split is FA4's.")
+    md, common = _build_flash_attn_metadata(
+        batch_spec, num_speculative_tokens, CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    assert (md.num_split_decodes, md.num_split_decode_tokens) == expected
+    if expected[0]:
+        assert md.split_decode_max_query_len == 1 + num_speculative_tokens
+        assert md.prefill_query_start_loc is not None
+        assert torch.equal(
+            md.prefill_query_start_loc,
+            common.query_start_loc[expected[0] :] - expected[1],
+        )
+    else:
+        assert md.prefill_query_start_loc is None
+
+
+@pytest.mark.parametrize(
+    "cudagraph_mode_name,max_cudagraph_capture_size,expected",
+    [
+        # Mixed batches replay in FULL graphs up to the capture size: one call.
+        ("FULL", 512, (0, 0)),
+        # Past the capture size a mixed batch runs eagerly: split.
+        ("FULL", 16, (2, 8)),
+        # Mixed batches never replay in a FULL graph: split.
+        ("FULL_AND_PIECEWISE", 512, (2, 8)),
+        ("PIECEWISE", 512, (2, 8)),
+        ("FULL_DECODE_ONLY", 512, (2, 8)),
+    ],
+)
+def test_flash_attn_split_respects_full_mixed_cuda_graphs(
+    default_vllm_config,
+    cudagraph_mode_name: str,
+    max_cudagraph_capture_size: int,
+    expected: tuple[int, int],
+):
+    """The split changes the call sequence per batch, so it never applies to a
+    mixed batch that a FULL CUDA graph may capture or replay."""
+    from vllm.config import CUDAGraphMode
+
+    if not _fa4_selected_for_fp8_cache():
+        pytest.skip("The speculative mixed-batch split is FA4's.")
+    batch_spec = FA_SPLIT_BATCH_SPECS["mixed_spec_small"]  # 26 tokens
+    md, _ = _build_flash_attn_metadata(
+        batch_spec,
+        3,
+        CUDAGraphMode[cudagraph_mode_name],
+        max_cudagraph_capture_size,
+    )
+    assert (md.num_split_decodes, md.num_split_decode_tokens) == expected
+    assert (md.prefill_query_start_loc is None) == (expected[0] == 0)

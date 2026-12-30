@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
 from vllm.model_executor.layers.fused_qk_norm_rope import fused_qk_rmsnorm_rope_gate
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
+    get_input_group_scale_rule,
     get_input_quant_key,
 )
 from vllm.model_executor.layers.layernorm import (
@@ -485,17 +486,38 @@ class Qwen3NextAttention(nn.Module):
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)
-            elif (key := get_input_quant_key(self.o_proj)) == kFp8StaticTensorSym or (
+            elif (
+                key := get_input_quant_key(self.o_proj, group_scale_rule_aware=True)
+            ) == kFp8StaticTensorSym or (
                 current_platform.is_cuda() and key == kFp8Dynamic128Sym
             ):
                 scale = self.o_proj.input_scale if key == kFp8StaticTensorSym else None
-                data, scale = fused_sigmoid_gate_mul(attn_output, gate, scale, key)
+                rule = get_input_group_scale_rule(self.o_proj)
+                unquantized = None
+                if rule is not None and rule.min_rows > 0:
+                    # Written instead of the FP8 output below rule.min_rows
+                    # tokens, where o_proj quantizes for itself.
+                    unquantized = attn_output.new_empty(
+                        (
+                            rule.unquantized_rows(attn_output.shape[0]),
+                            attn_output.shape[-1],
+                        )
+                    )
+                data, scale = fused_sigmoid_gate_mul(
+                    attn_output,
+                    gate,
+                    scale,
+                    key,
+                    group_scale_rule=rule,
+                    unquantized_out=unquantized,
+                )
                 attn_output = QuantizedActivation(
                     data=data,
                     scale=scale,
                     orig_dtype=attn_output.dtype,
                     orig_shape=attn_output.shape,
                     quant_key=key,
+                    unquantized=unquantized,
                 )
             else:
                 attn_output, _ = fused_sigmoid_gate_mul(attn_output, gate)

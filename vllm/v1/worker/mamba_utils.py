@@ -17,6 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -36,6 +37,8 @@ logger = init_logger(__name__)
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
 # microbenchmarks
 _TEMPORAL_TILES = 16
+# Programs per SM of the persistent state-copy kernels.
+_COPY_PROGRAMS_PER_SM = 2
 
 
 @triton.jit(do_not_specialize=["num_requests"])
@@ -229,6 +232,8 @@ def _copy_mamba_state_block(
     temporal copies otherwise leave the GPU under-filled). Conv states are
     small; only `tile_idx == 0` copies them. `TEMPORAL_TILES == 1` and
     `tile_idx == 0` reproduces the untiled behavior.
+
+    The body has no `return`, so callers may run it inside a loop.
     """
     state_base_addr = tl.load(state_base_addrs_ptr + state_idx)
     state_block_stride = tl.load(state_block_strides_ptr + state_idx)
@@ -252,119 +257,201 @@ def _copy_mamba_state_block(
 
     is_conv_state = conv_width > 0
 
-    if CONV_STATE_DIM_FIRST and is_conv_state:
-        # Conv states are small; only tile 0 does the copy. Higher tiles
-        # early-return so they contribute nothing beyond a bounds check.
-        if tile_idx > 0:
-            return
-        # DS conv layout: state_len is the slide axis; copy per dim row.
-        src_block_id = tl.load(block_table_base + src_col).to(tl.int64)
-        dim_rows = tl.load(state_dim_row_count_ptr + state_idx)
-        row_stride = tl.load(state_dim_row_stride_ptr + state_idx)
-        src_block_addr = state_base_addr + src_block_id * state_block_stride
-        offsets = tl.arange(0, COPY_BLOCK_SIZE)
-
-        # Stable row-to-lane ownership makes left shifts memmove-safe while
-        # exposing the dimension rows in parallel. All addresses retain
-        # state_elem_size alignment: tensor strides and token offsets are
-        # measured in whole elements before conversion to bytes.
-        num_dst_tokens = conv_width - token_bias
-        for token_idx in range(0, num_dst_tokens):
-            for row_base in range(0, dim_rows, COPY_BLOCK_SIZE):
-                rows = row_base + offsets
-                mask = rows < dim_rows
-                src_byte_addr = (
-                    src_block_addr
-                    + rows * row_stride
-                    + (token_idx + token_bias) * state_elem_size
-                )
-                dst_byte_addr = (
-                    dst_addr + rows * row_stride + token_idx * state_elem_size
-                )
-                if state_elem_size == 2:
-                    src_u16 = src_byte_addr.to(tl.pointer_type(tl.uint16))
-                    dst_u16 = dst_byte_addr.to(tl.pointer_type(tl.uint16))
-                    data_u16 = tl.load(src_u16, mask=mask)
-                    tl.store(dst_u16, data_u16, mask=mask)
-                elif state_elem_size == 4:
-                    src_u32 = src_byte_addr.to(tl.pointer_type(tl.uint32))
-                    dst_u32 = dst_byte_addr.to(tl.pointer_type(tl.uint32))
-                    data_u32 = tl.load(src_u32, mask=mask)
-                    tl.store(dst_u32, data_u32, mask=mask)
-                else:
-                    for byte_idx in range(0, state_elem_size):
-                        src_u8 = (src_byte_addr + byte_idx).to(
-                            tl.pointer_type(tl.uint8)
-                        )
-                        dst_u8 = (dst_byte_addr + byte_idx).to(
-                            tl.pointer_type(tl.uint8)
-                        )
-                        data_u8 = tl.load(src_u8, mask=mask)
-                        tl.store(dst_u8, data_u8, mask=mask)
-        return
-
     if is_conv_state:
-        if tile_idx > 0:
-            return
-        # SD conv: copy
-        #   state[bt[src_col], token_bias:] ->
-        #   state[bt[dst_col], :conv_width - token_bias]
-        src_block_id = tl.load(block_table_base + src_col).to(tl.int64)
-        src_block_addr = state_base_addr + src_block_id * state_block_stride
-        token_bytes = state_inner_size * state_elem_size
-        num_dst_tokens = conv_width - token_bias
+        # Conv states are small; only tile 0 does the copy. Higher tiles
+        # contribute nothing beyond a bounds check.
+        if tile_idx == 0:
+            src_block_id = tl.load(block_table_base + src_col).to(tl.int64)
+            src_block_addr = state_base_addr + src_block_id * state_block_stride
+            num_dst_tokens = conv_width - token_bias
+            if CONV_STATE_DIM_FIRST:
+                _copy_conv_state_dim_first(
+                    src_block_addr,
+                    dst_addr,
+                    token_bias,
+                    num_dst_tokens,
+                    state_elem_size,
+                    tl.load(state_dim_row_count_ptr + state_idx),
+                    tl.load(state_dim_row_stride_ptr + state_idx),
+                    COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+                )
+            else:
+                # SD conv: copy
+                #   state[bt[src_col], token_bias:] ->
+                #   state[bt[dst_col], :conv_width - token_bias]
+                token_bytes = state_inner_size * state_elem_size
+                # Distinct blocks and exact self-copies cannot have a
+                # destructive overlap, so retain the u64-vectorized
+                # single-CTA copy.
+                if (src_block_id != dest_block_id) | (token_bias == 0):
+                    src_addr = src_block_addr + token_bias.to(tl.int64) * token_bytes
+                    copy_size = num_dst_tokens.to(tl.int64) * token_bytes
+                    _memcpy_u64_tiled(
+                        src_addr,
+                        dst_addr,
+                        copy_size,
+                        tile_idx,
+                        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+                        NUM_TILES=1,
+                    )
+                else:
+                    # Copy tokens from low to high. Each token-sized source
+                    # and destination region is disjoint, so same-block left
+                    # shifts are memmove-safe without a barrier.
+                    for token_idx in range(0, num_dst_tokens):
+                        src_token = (
+                            src_block_addr + (token_idx + token_bias) * token_bytes
+                        )
+                        dst_token = dst_addr + token_idx * token_bytes
+                        _memcpy_u64_tiled(
+                            src_token,
+                            dst_token,
+                            token_bytes,
+                            tile_idx,
+                            COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+                            NUM_TILES=1,
+                        )
+    else:
+        # Temporal state: copy state[bt[src_col + token_bias]] ->
+        # state[bt[dst_col]]; a positional state (conv_width < 0) holds every
+        # speculative token's entry in its one block, so it is copied from
+        # src_col whatever was accepted. Body u64 range is partitioned across
+        # TEMPORAL_TILES CTAs to keep the SMs filled at small batch.
+        src_bias = tl.where(conv_width < 0, 0, token_bias)
+        actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(
+            tl.int64
+        )
+        src_addr = state_base_addr + actual_src_block_id * state_block_stride
+        # Use natural block data size (inner_size * elem_size), NOT
+        # state_block_stride which is the page stride and can exceed the
+        # actual data when the state tensor uses as_strided page padding.
+        copy_size = state_inner_size * state_elem_size
+        _memcpy_u64_tiled(
+            src_addr,
+            dst_addr,
+            copy_size,
+            tile_idx,
+            COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+            NUM_TILES=TEMPORAL_TILES,
+        )
 
-        # Distinct blocks and exact self-copies cannot have a destructive
-        # overlap, so retain the u64-vectorized single-CTA copy.
-        if src_block_id != dest_block_id or token_bias == 0:
-            src_addr = src_block_addr + token_bias.to(tl.int64) * token_bytes
-            copy_size = num_dst_tokens.to(tl.int64) * token_bytes
-            _memcpy_u64_tiled(
-                src_addr,
-                dst_addr,
-                copy_size,
-                tile_idx,
-                COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
-                NUM_TILES=1,
+
+@triton.jit
+def _copy_conv_state_dim_first(
+    src_block_addr,
+    dst_addr,
+    token_bias,
+    num_dst_tokens,
+    state_elem_size,
+    dim_rows,
+    row_stride,
+    COPY_BLOCK_SIZE: tl.constexpr,
+):
+    """DS conv layout: state_len is the slide axis; copy per dim row.
+
+    Stable row-to-lane ownership makes left shifts memmove-safe while
+    exposing the dimension rows in parallel. All addresses retain
+    state_elem_size alignment: tensor strides and token offsets are
+    measured in whole elements before conversion to bytes.
+    """
+    offsets = tl.arange(0, COPY_BLOCK_SIZE)
+    for token_idx in range(0, num_dst_tokens):
+        for row_base in range(0, dim_rows, COPY_BLOCK_SIZE):
+            rows = row_base + offsets
+            mask = rows < dim_rows
+            src_byte_addr = (
+                src_block_addr
+                + rows * row_stride
+                + (token_idx + token_bias) * state_elem_size
             )
-            return
+            dst_byte_addr = dst_addr + rows * row_stride + token_idx * state_elem_size
+            if state_elem_size == 2:
+                src_u16 = src_byte_addr.to(tl.pointer_type(tl.uint16))
+                dst_u16 = dst_byte_addr.to(tl.pointer_type(tl.uint16))
+                data_u16 = tl.load(src_u16, mask=mask)
+                tl.store(dst_u16, data_u16, mask=mask)
+            elif state_elem_size == 4:
+                src_u32 = src_byte_addr.to(tl.pointer_type(tl.uint32))
+                dst_u32 = dst_byte_addr.to(tl.pointer_type(tl.uint32))
+                data_u32 = tl.load(src_u32, mask=mask)
+                tl.store(dst_u32, data_u32, mask=mask)
+            else:
+                for byte_idx in range(0, state_elem_size):
+                    src_u8 = (src_byte_addr + byte_idx).to(tl.pointer_type(tl.uint8))
+                    dst_u8 = (dst_byte_addr + byte_idx).to(tl.pointer_type(tl.uint8))
+                    data_u8 = tl.load(src_u8, mask=mask)
+                    tl.store(dst_u8, data_u8, mask=mask)
 
-        # Copy tokens from low to high. Each token-sized source and destination
-        # region is disjoint, so same-block left shifts are memmove-safe
-        # without a barrier.
-        for token_idx in range(0, num_dst_tokens):
-            src_token = src_block_addr + (token_idx + token_bias) * token_bytes
-            dst_token = dst_addr + token_idx * token_bytes
-            _memcpy_u64_tiled(
-                src_token,
-                dst_token,
-                token_bytes,
+
+@triton.jit
+def _copy_mamba_states_persistent(
+    todo,
+    req_idxs,
+    src_cols,
+    dst_cols,
+    token_biases,
+    block_table_ptrs_ptr,
+    block_table_stride_req,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_elem_sizes_ptr,
+    state_inner_sizes_ptr,
+    state_conv_widths_ptr,
+    state_group_indices_ptr,
+    state_dim_row_count_ptr,
+    state_dim_row_stride_ptr,
+    NUM_STATES: tl.constexpr,
+    COPY_BLOCK_SIZE: tl.constexpr,
+    CONV_STATE_DIM_FIRST: tl.constexpr,
+    TEMPORAL_TILES: tl.constexpr,
+    ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr,
+    SKIP_TEMPORAL_STATE_COPY: tl.constexpr,
+):
+    """Run every (request, state, tile) copy of the requests set in `todo`.
+
+    `todo`, `req_idxs`, `src_cols`, `dst_cols` and `token_biases` are
+    per-batch-row vectors that every program holds whole. The programs of a
+    1D grid stride over the work items, so a step in which no request crosses
+    a block boundary costs one wave of programs that find no work, instead of
+    `num_reqs * NUM_STATES * TEMPORAL_TILES` programs that each exit early.
+    """
+    todo_i32 = todo.to(tl.int32)
+    # The n-th request to copy is the row whose inclusive prefix count is n+1.
+    rank = tl.cumsum(todo_i32, axis=0) - 1
+    ITEMS_PER_REQ: tl.constexpr = NUM_STATES * TEMPORAL_TILES
+    num_items = tl.sum(todo_i32, axis=0) * ITEMS_PER_REQ
+    for item in range(tl.program_id(0), num_items, tl.num_programs(0)):
+        sel = todo & (rank == item // ITEMS_PER_REQ)
+        state_idx = (item % ITEMS_PER_REQ) // TEMPORAL_TILES
+        tile_idx = item % TEMPORAL_TILES
+        conv_width = tl.load(state_conv_widths_ptr + state_idx)
+        token_bias = tl.sum(tl.where(sel, token_biases, 0), axis=0)
+        if ZERO_TEMPORAL_TOKEN_BIAS:
+            token_bias = tl.where(conv_width > 0, token_bias, 0)
+        # state_conv_widths doubles as the state-kind tag: zero marks
+        # temporal state.
+        if (conv_width != 0) | (not SKIP_TEMPORAL_STATE_COPY):
+            _copy_mamba_state_block(
+                state_idx,
+                tl.sum(tl.where(sel, req_idxs, 0), axis=0),
+                tl.sum(tl.where(sel, src_cols, 0), axis=0),
+                tl.sum(tl.where(sel, dst_cols, 0), axis=0),
+                token_bias,
+                block_table_ptrs_ptr,
+                block_table_stride_req,
+                state_base_addrs_ptr,
+                state_block_strides_ptr,
+                state_elem_sizes_ptr,
+                state_inner_sizes_ptr,
+                state_conv_widths_ptr,
+                state_group_indices_ptr,
+                state_dim_row_count_ptr,
+                state_dim_row_stride_ptr,
                 tile_idx,
-                COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
-                NUM_TILES=1,
+                COPY_BLOCK_SIZE,
+                CONV_STATE_DIM_FIRST,
+                TEMPORAL_TILES,
             )
-        return
-
-    # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]];
-    # a positional state (conv_width < 0) holds every speculative token's entry
-    # in its one block, so it is copied from src_col whatever was accepted.
-    # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
-    # SMs filled at small batch.
-    src_bias = tl.where(conv_width < 0, 0, token_bias)
-    actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(tl.int64)
-    src_addr = state_base_addr + actual_src_block_id * state_block_stride
-    # Use natural block data size (inner_size * elem_size), NOT
-    # state_block_stride which is the page stride and can exceed the
-    # actual data when the state tensor uses as_strided page padding.
-    copy_size = state_inner_size * state_elem_size
-    _memcpy_u64_tiled(
-        src_addr,
-        dst_addr,
-        copy_size,
-        tile_idx,
-        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
-        NUM_TILES=TEMPORAL_TILES,
-    )
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -405,8 +492,13 @@ def postprocess_mamba_fused_kernel(
     # COPY_BLOCK_SIZE: fixed tuning parameter for memory copy loop
     COPY_BLOCK_SIZE: tl.constexpr,
     CONV_STATE_DIM_FIRST: tl.constexpr,
-    # HAS_IDX_MAPPING: when True, program_id(0) is a batch index resolved to a
-    # req-state slot via idx_mapping_ptr (V2). When False, it is the req index.
+    # NUM_STATES: length of the flattened state metadata.
+    NUM_STATES: tl.constexpr,
+    # BLOCK_REQS: power of two >= num_reqs; every program holds the whole
+    # batch's decisions.
+    BLOCK_REQS: tl.constexpr,
+    # HAS_IDX_MAPPING: when True, batch row i is resolved to a req-state slot
+    # via idx_mapping_ptr (V2). When False, it is the req index.
     HAS_IDX_MAPPING: tl.constexpr = False,
     # PRECOMPUTED_NEW_COMPUTED: when True, num_computed_tokens_ptr already holds
     # the post-step new_num_computed value (V2 supplies the advanced count).
@@ -416,86 +508,65 @@ def postprocess_mamba_fused_kernel(
     # ReplaySSM-owned transition; canonical convolution state still needs the
     # generic snapshot at the same block boundary.
     SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
-    # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned across
-    # TEMPORAL_TILES CTAs along the u64 inner range. Callers must launch a
-    # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
-    # the existing 2D-grid contract.
+    # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned into
+    # TEMPORAL_TILES work items along the u64 inner range.
     TEMPORAL_TILES: tl.constexpr = 1,
 ):
     """Fused GPU kernel for postprocess_mamba that computes decisions AND performs
     mamba state copies without any CPU-GPU synchronization.
 
-    Grid: (num_reqs, num_states [, TEMPORAL_TILES])
-    - program_id(0) = request/batch index
-    - program_id(1) = state_idx (flattened index into layer/state_type metadata)
-    - program_id(2) = temporal-copy tile index (0 when TEMPORAL_TILES == 1)
-
-    The kernel indexes directly into pre-flattened metadata arrays using
-    program_id(1). The grid dimensions encode the total state count.
+    Grid: (num_programs,), persistent. Every program computes the decision for
+    the whole batch, then the programs share the (request, state, tile) copies
+    of the requests that crossed a block boundary
+    (`_copy_mamba_states_persistent`). Most decode steps cross none, and then
+    the launch costs one wave of programs whatever the batch size.
     """
-    batch_idx = tl.program_id(0)
-    state_idx = tl.program_id(1)
-    tile_idx = tl.program_id(2)
-
-    # Bounds check
-    if batch_idx >= num_reqs:
-        return
-
+    rows = tl.arange(0, BLOCK_REQS)
+    valid = rows < num_reqs
     if HAS_IDX_MAPPING:
-        req_idx = tl.load(idx_mapping_ptr + batch_idx)
-        if req_idx < 0:
-            return
+        req_idxs = tl.load(idx_mapping_ptr + rows, mask=valid, other=-1)
+        valid = valid & (req_idxs >= 0)
     else:
-        req_idx = batch_idx
+        req_idxs = rows
 
     # Compute decision logic (mirrors postprocess_mamba Python reference)
-    num_accepted = tl.load(num_accepted_tokens_ptr + req_idx)
-    src_block_idx = tl.load(mamba_state_idx_ptr + req_idx)
+    num_accepted = tl.load(num_accepted_tokens_ptr + req_idxs, mask=valid, other=1)
+    src_block_idxs = tl.load(mamba_state_idx_ptr + req_idxs, mask=valid, other=0)
 
     if PRECOMPUTED_NEW_COMPUTED:
-        new_num_computed = tl.load(num_computed_tokens_ptr + req_idx)
+        new_num_computed = tl.load(
+            num_computed_tokens_ptr + req_idxs, mask=valid, other=0
+        )
         num_tokens_running_state = new_num_computed - num_accepted + 1
     else:
-        num_scheduled = tl.load(num_scheduled_tokens_ptr + req_idx)
-        num_computed = tl.load(num_computed_tokens_ptr + req_idx)
-        num_draft = tl.load(num_draft_tokens_ptr + req_idx)
+        num_scheduled = tl.load(num_scheduled_tokens_ptr + req_idxs, mask=valid, other=0)
+        num_computed = tl.load(num_computed_tokens_ptr + req_idxs, mask=valid, other=0)
+        num_draft = tl.load(num_draft_tokens_ptr + req_idxs, mask=valid, other=0)
         num_tokens_running_state = num_computed + num_scheduled - num_draft
         new_num_computed = num_tokens_running_state + num_accepted - 1
 
-    needs_copy, accept_token_bias, dest_block_idx = mamba_state_copy_boundary(
+    needs_copy, accept_token_biases, dest_block_idxs = mamba_state_copy_boundary(
         num_tokens_running_state,
         new_num_computed,
         block_size,
     )
+    needs_copy = valid & needs_copy
+    same_block = src_block_idxs == dest_block_idxs
 
-    if not needs_copy:
-        return
+    # Update the accepted-token count once per request (program 0 only).
+    tl.store(
+        num_accepted_tokens_out_ptr + req_idxs,
+        tl.full([BLOCK_REQS], 1, tl.int32),
+        mask=needs_copy & same_block & (tl.program_id(0) == 0),
+    )
 
-    # Update accepted-token count before early exits (per-request, so only
-    # state_idx == 0 writes). Also guard on tile_idx == 0 so tiles > 0
-    # (when TEMPORAL_TILES > 1) do not duplicate the store.
-    if src_block_idx == dest_block_idx and state_idx == 0 and tile_idx == 0:
-        tl.store(num_accepted_tokens_out_ptr + req_idx, 1)
-
-    # Skip no-op self-copy.
-    if src_block_idx == dest_block_idx and accept_token_bias == 0:
-        return
-
-    if SKIP_TEMPORAL_STATE_COPY:
-        # The flattened metadata interleaves convolution and temporal states.
-        # state_conv_widths doubles as the state-kind tag: a positive width is
-        # canonical convolution state, while zero marks ReplaySSM-owned temporal
-        # state and must bypass _copy_mamba_state_block.
-        conv_width = tl.load(state_conv_widths_ptr + state_idx)
-        if conv_width == 0:
-            return
-
-    _copy_mamba_state_block(
-        state_idx,
-        req_idx,
-        src_block_idx,
-        dest_block_idx,
-        accept_token_bias,
+    # Skip no-op self-copies.
+    _copy_mamba_states_persistent(
+        needs_copy & ~(same_block & (accept_token_biases == 0)),
+        req_idxs,
+        src_block_idxs,
+        dest_block_idxs,
+        accept_token_biases,
         block_table_ptrs_ptr,
         block_table_stride_req,
         state_base_addrs_ptr,
@@ -506,10 +577,12 @@ def postprocess_mamba_fused_kernel(
         state_group_indices_ptr,
         state_dim_row_count_ptr,
         state_dim_row_stride_ptr,
-        tile_idx,
-        COPY_BLOCK_SIZE,
-        CONV_STATE_DIM_FIRST,
-        TEMPORAL_TILES,
+        NUM_STATES=NUM_STATES,
+        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+        CONV_STATE_DIM_FIRST=CONV_STATE_DIM_FIRST,
+        TEMPORAL_TILES=TEMPORAL_TILES,
+        ZERO_TEMPORAL_TOKEN_BIAS=False,
+        SKIP_TEMPORAL_STATE_COPY=SKIP_TEMPORAL_STATE_COPY,
     )
 
 
@@ -588,10 +661,12 @@ def precopy_mamba_align_fused_kernel(
     num_reqs,
     COPY_BLOCK_SIZE: tl.constexpr,
     CONV_STATE_DIM_FIRST: tl.constexpr,
+    # NUM_STATES, BLOCK_REQS: see postprocess_mamba_fused_kernel.
+    NUM_STATES: tl.constexpr,
+    BLOCK_REQS: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
     ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr = False,
-    # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
-    # the 2D-grid contract; > 1 requires a 3D grid.
+    # TEMPORAL_TILES: see postprocess_mamba_fused_kernel.
     TEMPORAL_TILES: tl.constexpr = 1,
 ):
     """Pre-copy mamba state across block boundaries.
@@ -603,40 +678,31 @@ def precopy_mamba_align_fused_kernel(
     (shared `_copy_mamba_state_block` body), but driven by the GPU-resident src
     columns so it needs no CPU-GPU sync (async-scheduling safe).
 
-    Grid: (num_reqs, num_states [, TEMPORAL_TILES]). The runner passes
-    a batch-to-state idx_mapping; HAS_IDX_MAPPING=False is for arrays already
-    staged in batch order.
+    Grid: (num_programs,), persistent, as in `postprocess_mamba_fused_kernel`.
+    The runner passes a batch-to-state idx_mapping; HAS_IDX_MAPPING=False is
+    for arrays already staged in batch order.
     """
-    batch_idx = tl.program_id(0)
-    state_idx = tl.program_id(1)
-    tile_idx = tl.program_id(2)
-    if batch_idx >= num_reqs:
-        return
+    rows = tl.arange(0, BLOCK_REQS)
+    valid = rows < num_reqs
     if HAS_IDX_MAPPING:
-        req_idx = tl.load(idx_mapping_ptr + batch_idx)
-        if req_idx < 0:
-            return
+        req_idxs = tl.load(idx_mapping_ptr + rows, mask=valid, other=-1)
+        valid = valid & (req_idxs >= 0)
     else:
-        req_idx = batch_idx
+        req_idxs = rows
 
-    src_col = tl.load(src_col_ptr + req_idx)
-    dst_col = tl.load(mamba_state_idx_ptr + req_idx)
+    src_cols = tl.load(src_col_ptr + req_idxs, mask=valid, other=-1)
+    dst_cols = tl.load(mamba_state_idx_ptr + req_idxs, mask=valid, other=-1)
     # Fresh state, or still writing the same block: kernels locate the initial
     # state in-block via num_accepted (preserved when no boundary is crossed),
     # so there is nothing to copy.
-    if src_col < 0 or src_col == dst_col:
-        return
-
-    token_bias = tl.load(token_bias_ptr + req_idx)
-    if ZERO_TEMPORAL_TOKEN_BIAS:
-        conv_width = tl.load(state_conv_widths_ptr + state_idx)
-        token_bias = tl.where(conv_width > 0, token_bias, 0)
-    _copy_mamba_state_block(
-        state_idx,
-        req_idx,
-        src_col,
-        dst_col,
-        token_bias,
+    todo = valid & (src_cols >= 0) & (src_cols != dst_cols)
+    token_biases = tl.load(token_bias_ptr + req_idxs, mask=todo, other=0)
+    _copy_mamba_states_persistent(
+        todo,
+        req_idxs,
+        src_cols,
+        dst_cols,
+        token_biases,
         block_table_ptrs_ptr,
         block_table_stride_req,
         state_base_addrs_ptr,
@@ -647,10 +713,12 @@ def precopy_mamba_align_fused_kernel(
         state_group_indices_ptr,
         state_dim_row_count_ptr,
         state_dim_row_stride_ptr,
-        tile_idx,
-        COPY_BLOCK_SIZE,
-        CONV_STATE_DIM_FIRST,
-        TEMPORAL_TILES,
+        NUM_STATES=NUM_STATES,
+        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
+        CONV_STATE_DIM_FIRST=CONV_STATE_DIM_FIRST,
+        TEMPORAL_TILES=TEMPORAL_TILES,
+        ZERO_TEMPORAL_TOKEN_BIAS=ZERO_TEMPORAL_TOKEN_BIAS,
+        SKIP_TEMPORAL_STATE_COPY=False,
     )
 
 
@@ -806,6 +874,8 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # Grid of the persistent state-copy kernels: a few programs per SM.
+    num_copy_programs: int = 1
 
     @classmethod
     def create(
@@ -887,6 +957,8 @@ class MambaSpecDecodeGPUContext:
             ),
             is_initialized=False,
             replayssm=None,
+            num_copy_programs=_COPY_PROGRAMS_PER_SM
+            * num_compute_units(device.index or 0),
         )
 
     def initialize_from_forward_context(
@@ -1181,9 +1253,9 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
-        total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
-        precopy_mamba_align_fused_kernel[grid](
+        max_num_reqs = self.num_accepted_tokens_snapshot.numel()
+        assert num_reqs <= max_num_reqs
+        precopy_mamba_align_fused_kernel[(self.num_copy_programs,)](
             state_idx_gpu,
             src_col_gpu,
             token_bias_gpu,
@@ -1201,6 +1273,8 @@ class MambaSpecDecodeGPUContext:
             num_reqs,
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+            NUM_STATES=self.num_states,
+            BLOCK_REQS=triton.next_power_of_2(max_num_reqs),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
@@ -1231,10 +1305,10 @@ class MambaSpecDecodeGPUContext:
         # decision buffer rather than only [:num_reqs].
         accepted_snapshot = self.num_accepted_tokens_snapshot
         accepted_snapshot.copy_(num_accepted_tokens_gpu)
+        max_num_reqs = accepted_snapshot.numel()
+        assert num_reqs <= max_num_reqs
 
-        total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
-        postprocess_mamba_fused_kernel[grid](
+        postprocess_mamba_fused_kernel[(self.num_copy_programs,)](
             accepted_snapshot,
             state_idx_gpu,
             None,  # num_scheduled: unused under PRECOMPUTED_NEW_COMPUTED
@@ -1256,6 +1330,8 @@ class MambaSpecDecodeGPUContext:
             block_size=self.block_size,
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+            NUM_STATES=self.num_states,
+            BLOCK_REQS=triton.next_power_of_2(max_num_reqs),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,

@@ -269,3 +269,47 @@ def native_batched_masked_quant_matmul(
             C[e, :num_tokens, :] = A[e, :num_tokens, :] @ B[e].transpose(0, 1)
 
     return C
+
+
+def group_scale_rule_quant(
+    y: torch.Tensor, rule
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """What a producer following GroupScaleRule `rule` (None: plain
+    per_token_group_quant_fp8) hands a linear for its bf16 output `y`
+    (M, K): `(q, s, unquantized)`.
+
+    From rule.min_rows rows on: per_token_group_quant_fp8 (UE8M0 scales if
+    rule.ue8m0), scales column-major (M, K // 128) with a TMA-aligned column
+    stride; unquantized is allocated but not written (NaN here, so a
+    consumer that reads it fails). Below: y itself as unquantized; q and s
+    are allocated but not written (NaN scales here)."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    m, k = y.shape
+    if rule is None:
+        q, s = per_token_group_quant_fp8(
+            y, 128, column_major_scales=True, use_ue8m0=False
+        )
+        return q, s, None
+    unquantized = None
+    if rule.min_rows > 0:
+        unquantized = torch.full(
+            (rule.unquantized_rows(m), k), float("nan"), dtype=y.dtype, device=y.device
+        )
+    if m < rule.min_rows:
+        q = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=y.device)
+        s = torch.full((k // 128, round_up(m, 4)), float("nan"), device=y.device)[
+            :, :m
+        ].t()
+        unquantized.copy_(y)
+        return q, s, unquantized
+    q, s = per_token_group_quant_fp8(
+        y,
+        128,
+        column_major_scales=True,
+        tma_aligned_scales=True,
+        use_ue8m0=rule.ue8m0,
+    )
+    return q, s, unquantized

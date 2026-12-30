@@ -26,6 +26,7 @@ from vllm.v1.attention.backend import (
     AttentionImpl,
     AttentionType,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.fa_utils import (
     FA4_SM90_FP8_HEAD_SIZES,
@@ -60,6 +61,7 @@ if is_flash_attn_varlen_func_available():
     )
 import vllm.envs as envs
 from vllm.config import (
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
@@ -713,9 +715,12 @@ class FlashAttentionMetadata:
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
 
-    # FA2 mixed batches: the leading single-token decodes run as a separate
-    # max_seqlen_q=1 call; the remaining requests use prefill_query_start_loc.
+    # Mixed batches (FA2, FA4): the leading decodes run as a separate call with
+    # max_seqlen_q=split_decode_max_query_len over their num_split_decode_tokens
+    # rows; the remaining requests use prefill_query_start_loc.
     num_split_decodes: int = 0
+    num_split_decode_tokens: int = 0
+    split_decode_max_query_len: int = 1
     prefill_query_start_loc: torch.Tensor | None = None
 
     # Optional aot scheduling
@@ -939,10 +944,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # FA2 has no tile scheduler: its grid is ceil(max_seqlen_q / 64) CTAs
         # per request, so decodes in a mixed batch launch mostly empty CTAs and
         # miss the max_seqlen_q=1 packed-GQA/split-KV path. Run them separately.
+        # FA4 runs a mixed batch's decodes, single-token or speculative
+        # (1 + k tokens), in the prefill's tile configuration; a separate call
+        # gives them the decode configuration of a pure-decode step. FA3 is
+        # left out: its AOT scheduler metadata describes the whole batch.
         self.split_mixed_batch = (
-            fa_versions == {2}
+            fa_versions in ({2}, {4})
             and self.dcp_world_size == 1
             and not current_platform.is_xpu()
+        )
+        self.split_decode_threshold = (
+            max_decode_query_len(vllm_config) if fa_versions == {4} else 1
         )
 
         self.cp_kv_cache_interleave_size = (
@@ -953,6 +965,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
         self.max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
+        # FA3/FA4 support FULL CUDA graphs for mixed batches too; a split call
+        # sequence must not be captured or replayed in one.
+        self.mixed_batch_full_cuda_graph = (
+            self.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+        )
 
         if self.use_full_cuda_graph and self.aot_schedule:
             # FA3 scheduler_metadata size: 1 + round_up(batch_size, 4) * 4
@@ -1162,23 +1179,36 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
         num_split_decodes = 0
+        num_split_decode_tokens = 0
         prefill_query_start_loc = None
-        if self.split_mixed_batch and max_query_len > 1:
+        decode_threshold = self.split_decode_threshold
+        if (
+            self.split_mixed_batch
+            and max_query_len > decode_threshold
+            and not (
+                self.mixed_batch_full_cuda_graph
+                and self.max_cudagraph_size is not None
+                and num_actual_tokens <= self.max_cudagraph_size
+            )
+        ):
             (
                 num_split_decodes,
                 num_split_prefills,
                 num_split_decode_tokens,
                 _,
-            ) = split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
+            ) = split_decodes_and_prefills(
+                common_attn_metadata, decode_threshold=decode_threshold
+            )
             if num_split_decodes and num_split_prefills:
-                assert num_split_decode_tokens == num_split_decodes
-                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, so mixed
-                # batches are never captured or replayed in a FULL CUDA graph.
+                # Safe wrt CUDA graphs: FA2 uses UNIFORM_BATCH, and FA4 skips
+                # the split above when mixed batches may run in a FULL graph,
+                # so a split batch is never captured or replayed in one.
                 prefill_query_start_loc = (
-                    query_start_loc[num_split_decodes:] - num_split_decodes
+                    query_start_loc[num_split_decodes:] - num_split_decode_tokens
                 )
             else:
                 num_split_decodes = 0
+                num_split_decode_tokens = 0
 
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
             raise ValueError(
@@ -1202,6 +1232,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_decode_tokens=num_decode_tokens,
             num_prefill_tokens=num_prefill_tokens,
             num_split_decodes=num_split_decodes,
+            num_split_decode_tokens=num_split_decode_tokens,
+            split_decode_max_query_len=decode_threshold,
             prefill_query_start_loc=prefill_query_start_loc,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
@@ -1640,15 +1672,16 @@ class FlashAttentionImpl(AttentionImpl):
             if num_decodes := attn_metadata.num_split_decodes:
                 assert attn_metadata.prefill_query_start_loc is not None
                 assert dynamic_causal is None and rswa_aux is None and mm_aux is None
+                num_decode_tokens = attn_metadata.num_split_decode_tokens
                 for tokens, seg_cu_seqlens_q, seg_max_seqlen_q, reqs in (
                     (
-                        slice(0, num_decodes),
+                        slice(0, num_decode_tokens),
                         cu_seqlens_q[: num_decodes + 1],
-                        1,
+                        attn_metadata.split_decode_max_query_len,
                         slice(None, num_decodes),
                     ),
                     (
-                        slice(num_decodes, num_actual_tokens),
+                        slice(num_decode_tokens, num_actual_tokens),
                         attn_metadata.prefill_query_start_loc,
                         max_seqlen_q,
                         slice(num_decodes, None),

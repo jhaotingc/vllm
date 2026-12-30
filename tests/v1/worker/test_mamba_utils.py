@@ -1129,7 +1129,7 @@ def _run_gpu_postprocess(
     accepted_gpu = t(num_accepted_tokens)
     num_reqs = len(req_ids)
     gpu_ctx.num_accepted_tokens_snapshot[:num_reqs].copy_(accepted_gpu)
-    postprocess_mamba_fused_kernel[(num_reqs, gpu_ctx.num_states, _TEMPORAL_TILES)](
+    postprocess_mamba_fused_kernel[(gpu_ctx.num_copy_programs,)](
         gpu_ctx.num_accepted_tokens_snapshot,
         t(mamba_state_idx),
         t([num_scheduled_tokens[r] for r in req_ids]),
@@ -1151,6 +1151,8 @@ def _run_gpu_postprocess(
         block_size=gpu_ctx.block_size,
         COPY_BLOCK_SIZE=1024,
         CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
+        NUM_STATES=gpu_ctx.num_states,
+        BLOCK_REQS=triton.next_power_of_2(num_reqs),
         SKIP_TEMPORAL_STATE_COPY=gpu_ctx.replayssm is not None,
         TEMPORAL_TILES=_TEMPORAL_TILES,
     )

@@ -410,8 +410,9 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     expert_ends_ptr,
     M,  # num tokens
     N,  # intermediate size
-    # Stride
+    # Strides
     y_s_col_stride: tl.int64,
+    y_s_row_stride: tl.int64,
     # Information for float8
     eps,
     clamp_limit,
@@ -492,8 +493,8 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
 
         # store y_s
         group_id = n_offset // GROUP_SIZE
-        base_y_s_ptr = y_s_ptr + group_id * y_s_col_stride + m_offset
-        y_s_ptrs = base_y_s_ptr + offs_m
+        base_y_s_ptr = y_s_ptr + group_id * y_s_col_stride
+        y_s_ptrs = base_y_s_ptr + (m_offset + offs_m) * y_s_row_stride
         y_s = tl.reshape(y_s, (BLOCK_M,))
         tl.store(y_s_ptrs, y_s, live)
 
@@ -512,9 +513,13 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    column_major_scales: bool = True,
 ):
     """Gated activation + block-fp8 quant. `alpha`/`beta` select the gate
     (silu: alpha=1, beta=0; swigluoai: alpha, beta from config).
+
+    The scales are [M, (N // 2) // group_size], column-major by default;
+    `column_major_scales=False` writes them row-major (same values).
 
     Optional expert endpoints follow DeepGEMM's prefix-sum layout. Padding
     values and scales are left unwritten and must not be consumed as live rows.
@@ -535,9 +540,14 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     if output is None:
         output = torch.empty((M, N_2), dtype=fp8_dtype, device=input.device)
 
-    output_scales = torch.empty(
-        ((N_2 // GROUP_SIZE), M), dtype=torch.float32, device=input.device
-    ).transpose(0, 1)
+    if column_major_scales:
+        output_scales = torch.empty(
+            ((N_2 // GROUP_SIZE), M), dtype=torch.float32, device=input.device
+        ).transpose(0, 1)
+    else:
+        output_scales = torch.empty(
+            (M, (N_2 // GROUP_SIZE)), dtype=torch.float32, device=input.device
+        )
     if M == 0:
         return output, output_scales
 
@@ -560,9 +570,13 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         assert expert_ends.device == input.device and expert_ends.is_contiguous()
         assert expert_alignment > 0 and expert_alignment % BLOCK_M == 0
         num_experts = expert_ends.numel()
+        # Each program walks its expert's rows with stride grid_m * BLOCK_M.
+        # A budget of 32768 programs (grid_m 32 at 256 experts and 4 groups)
+        # shortens those walks; at 8192 the kernel ran at ~45 % of HBM
+        # bandwidth on H200 prefill shapes. The result does not depend on it.
         grid_m = min(
             triton.cdiv(M, BLOCK_M * num_experts),
-            max(1, triton.cdiv(8192, grid[1] * num_experts)),
+            max(1, triton.cdiv(32768, grid[1] * num_experts)),
         )
         grid = (grid_m, grid[1], num_experts)
     else:
@@ -577,6 +591,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         M,
         N,
         output_scales.stride(-1),
+        output_scales.stride(0),
         eps,
         clamp_limit if has_clamp else 0.0,
         alpha,

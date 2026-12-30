@@ -29,6 +29,7 @@ import torch
 
 from vllm.model_executor.layers.mamba import mamba_utils as layer_mamba_utils
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.v1.worker.mamba_utils import (
     _TEMPORAL_TILES,
     postprocess_mamba_fused_kernel,
@@ -158,6 +159,7 @@ def _reference(
 @_parametrize("has_idx_mapping", [True, False])
 @_parametrize("temporal_tiles", [1, _TEMPORAL_TILES])
 @_parametrize("positional", [False, True])
+@_parametrize("num_programs", [1, 5, 132])
 @_cuda_required
 def test_precopy_matches_v1_copy_specs(
     num_reqs,
@@ -166,6 +168,7 @@ def test_precopy_matches_v1_copy_specs(
     conv_state_dim_first,
     temporal_tiles,
     positional,
+    num_programs,
 ):
     device = torch.device("cuda")
     torch.manual_seed(0)
@@ -206,8 +209,8 @@ def test_precopy_matches_v1_copy_specs(
     bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
     # Non-identity mapping: block-table rows are request slots, not batch rows.
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device).flip(0)
-    grid = (num_reqs, NUM_LAYERS * 2, temporal_tiles)
-    precopy_mamba_align_fused_kernel[grid](
+    # Persistent: any number of programs covers every copy.
+    precopy_mamba_align_fused_kernel[(num_programs,)](
         dst_col,
         src_col,
         bias,
@@ -225,6 +228,8 @@ def test_precopy_matches_v1_copy_specs(
         num_reqs,
         COPY_BLOCK_SIZE=1024,
         CONV_STATE_DIM_FIRST=conv_state_dim_first,
+        NUM_STATES=NUM_LAYERS * 2,
+        BLOCK_REQS=triton.next_power_of_2(num_reqs),
         HAS_IDX_MAPPING=has_idx_mapping,
         TEMPORAL_TILES=temporal_tiles,
     )
@@ -273,7 +278,7 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
     )
     bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
     idx_mapping = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=device)
-    postprocess_mamba_fused_kernel[(num_reqs, NUM_LAYERS * 2, 1)](
+    postprocess_mamba_fused_kernel[(3,)](
         num_accepted.clone(),
         state_idx,
         None,
@@ -295,6 +300,8 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
         block_size=block_size,
         COPY_BLOCK_SIZE=1024,
         CONV_STATE_DIM_FIRST=conv_state_dim_first,
+        NUM_STATES=NUM_LAYERS * 2,
+        BLOCK_REQS=triton.next_power_of_2(num_reqs),
         HAS_IDX_MAPPING=True,
         PRECOMPUTED_NEW_COMPUTED=True,
         TEMPORAL_TILES=1,
@@ -333,9 +340,10 @@ if __name__ == "__main__":
         (False, True),  # conv_state_dim_first
         (1, _TEMPORAL_TILES),  # temporal_tiles
         (False, True),  # positional
+        (1, 5, 132),  # num_programs
     )
-    for nr, tb, mapping, dim_first, tt, pos in _CASES:
-        test_precopy_matches_v1_copy_specs(nr, tb, mapping, dim_first, tt, pos)
+    for nr, tb, mapping, dim_first, tt, pos, progs in _CASES:
+        test_precopy_matches_v1_copy_specs(nr, tb, mapping, dim_first, tt, pos, progs)
         print(
             f"OK num_reqs={nr} token_bias={tb} has_idx_mapping={mapping} "
             f"conv_dim_first={dim_first} temporal_tiles={tt} positional={pos}"

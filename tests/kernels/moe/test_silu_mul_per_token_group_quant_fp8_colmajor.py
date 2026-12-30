@@ -209,6 +209,27 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         assert torch.all(actual_q.view(torch.uint8)[~live] == 91)
 
 
+@pytest.mark.parametrize("T", [1, 83, 2048])
+@pytest.mark.parametrize("N", [128 * 2, 512 * 2])
+@pytest.mark.parametrize("use_ue8m0", [False, True])
+def test_silu_mul_fp8_quant_row_major_scales(T: int, N: int, use_ue8m0: bool):
+    """column_major_scales=False writes the same scale values row-major."""
+    set_random_seed(0)
+    input = torch.randn((T, N), dtype=torch.bfloat16, device=DEVICE)
+
+    q_col, s_col = silu_mul_per_token_group_quant_fp8_colmajor(
+        input, use_ue8m0=use_ue8m0
+    )
+    q_row, s_row = silu_mul_per_token_group_quant_fp8_colmajor(
+        input, use_ue8m0=use_ue8m0, column_major_scales=False
+    )
+
+    assert s_col.stride() == (1, T)
+    assert s_row.is_contiguous()
+    assert torch.equal(q_row.view(torch.uint8), q_col.view(torch.uint8))
+    assert torch.equal(s_row, s_col)
+
+
 @pytest.mark.parametrize("T", [128, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 @pytest.mark.parametrize("clamp_limit", [7.0, 10.0])

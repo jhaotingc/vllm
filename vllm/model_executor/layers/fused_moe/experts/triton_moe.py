@@ -47,6 +47,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     is_deep_gemm_e8m0_used,
+    silu_mul_per_token_group_quant_fp8_colmajor,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
@@ -655,6 +656,28 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 cache2_dim,
                 BLOCK_M=16,
                 GROUP_K=128,
+            )
+        elif (
+            activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+            and self.quant_config.use_fp8_w8a8
+            and self.block_shape == [128, 128]
+            and lora_context is None
+            and a2_scale is None
+            and not self.quantization_emulation
+            and is_deep_gemm_e8m0_used()
+            and current_platform.is_cuda()
+        ):
+            # UE8M0 scales: the same bits as activation + per_token_group_quant,
+            # in one pass. Row-major scales keep each row's K groups together
+            # for the second GEMM's per-row scale loads.
+            qintermediate_cache2, a2q_scale = (
+                silu_mul_per_token_group_quant_fp8_colmajor(
+                    intermediate_cache1.view(-1, N),
+                    use_ue8m0=True,
+                    group_size=128,
+                    column_major_scales=False,
+                )
             )
         elif (
             activation == MoEActivation.SILU

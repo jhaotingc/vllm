@@ -145,8 +145,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        check_fault: Callable[[], None] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
+        self.check_fault = check_fault
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
@@ -218,11 +220,21 @@ class AsyncOutput(AsyncModelRunnerOutput):
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
+        except Exception:
+            if self.check_fault is not None:
+                # A kernel that gave up a wait may then trap: name it, with
+                # the CUDA error as the context.
+                self.check_fault()
+            raise
         finally:
             if self.take_kv_transfer_results is not None:
                 # Include transfers that finished while the GPU ran this step.
                 # On failure, they are reported with the step's KV output.
                 self.take_kv_transfer_results(self.model_runner_output)
+        if self.check_fault is not None:
+            # The step has finished: raise before any of its tokens is
+            # returned (`ModelState.check_fault`).
+            self.check_fault()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

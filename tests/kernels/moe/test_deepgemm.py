@@ -142,6 +142,31 @@ def test_grouped_output_weights_rows_without_reading_nan_padding(num_rows):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("num_tokens", [1, 300, 4096])
+def test_ep_gather_adds_nothing_for_remote_routes(num_tokens):
+    # Routes to experts that are not local add nothing, even when the row and
+    # the weight they point at hold NaN. Small integers and power-of-two
+    # weights keep every sum exact, so the check is bitwise.
+    topk, hidden_size, num_experts = 8, 2048, 16
+    expert_map = torch.arange(num_experts, device="cuda", dtype=torch.int32)
+    expert_map[1::2] = -1
+    ids = torch.randint(0, num_experts, (num_tokens, topk), device="cuda")
+    valid = expert_map[ids] >= 0
+    index = torch.randperm(num_tokens * topk, device="cuda", dtype=torch.int32)
+    index = index.view(num_tokens, topk)
+    inputs = torch.randint(-4, 5, (num_tokens * topk, hidden_size), device="cuda")
+    inputs = inputs.to(torch.bfloat16)
+    inputs[index[~valid].long()] = float("nan")
+    weights = torch.full((num_tokens, topk), 0.25, device="cuda")
+    weights[:, ::2] = 0.5
+    weights[~valid] = float("nan")
+    output = torch.empty((num_tokens, hidden_size), device="cuda", dtype=inputs.dtype)
+    ep_gather(inputs, ids, weights, index, expert_map, output)
+    rows = inputs[index.long()].float() * weights[..., None]
+    expected = torch.where(valid[..., None], rows, 0).sum(dim=1).to(inputs.dtype)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("workspace_dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("num_columns", [2048, 6144, 6145])
 def test_fp8_workspace_shape(workspace_dtype, num_columns):
@@ -210,6 +235,49 @@ def test_deepgemm_moe_permute_fused_quant():
     expected = torch.zeros((len(q), 8), device="cuda", dtype=torch.uint8)
     expected[rows] = (scales.view(torch.int32) >> 23).byte()[[0, 2, 0]]
     assert torch.equal(packed.contiguous().view(torch.uint8), expected)
+
+
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+@pytest.mark.parametrize("prequantized", [True, False])
+def test_deepgemm_moe_permute_fp32_mn_major_scales(prequantized):
+    from vllm.platforms import current_platform
+    from vllm.third_party.deep_gemm.utils.layout import (
+        get_mn_major_tma_aligned_tensor,
+    )
+    from vllm.utils.math_utils import round_up
+
+    if not current_platform.is_device_capability_family(90):
+        pytest.skip("Requires SM9.x")
+
+    x = torch.randn(3, 8, 128, device="cuda")
+    x *= torch.arange(8, device="cuda").float().exp2()[:, None]
+    x[0, 3] = 0.0  # a zero group (scale at the 1e-10 floor)
+    x = x.flatten(1).bfloat16()
+    ref, scales = per_token_group_quant_fp8(x, 128, use_ue8m0=True)
+    ids = torch.tensor([[0, 2], [1, -1], [3, 1]], device="cuda", dtype=torch.int32)
+    expert_map = torch.tensor([2, -1, 0, 1], device="cuda", dtype=torch.int32)
+    q, sf, ends, inv, align = deepgemm_moe_permute(
+        ref if prequantized else x,
+        scales if prequantized else None,
+        ids,
+        3,
+        expert_map,
+        None,
+        use_psum_layout=True,
+        fp32_mn_major_scales=True,
+    )
+
+    # One hit per local expert, in source-token order 0, 2, 0.
+    rows = [0, align, 2 * align]
+    assert ends.tolist() == [1, align + 1, 2 * align + 1]
+    assert inv[[0, 2, 0], [1, 0, 0]].tolist() == rows
+    assert torch.equal(q.view(torch.uint8)[rows], ref.view(torch.uint8)[[0, 2, 0]])
+    # Already in DeepGEMM's MN-major, TMA-aligned layout: no transpose copy.
+    assert sf.dtype == torch.float32 and sf.stride() == (1, round_up(len(q), 4))
+    assert get_mn_major_tma_aligned_tensor(sf).data_ptr() == sf.data_ptr()
+    expected = torch.zeros((len(q), 8), device="cuda", dtype=torch.float32)
+    expected[rows] = scales[[0, 2, 0]]
+    assert torch.equal(sf, expected)
 
 
 def make_block_quant_fp8_weights(

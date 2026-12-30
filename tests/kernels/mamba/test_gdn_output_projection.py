@@ -181,3 +181,95 @@ def test_fused_gated_rms_norm_fp8_matches_chain(
     dist = (codes(q) - codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
+
+
+# Rules of the dynamic FlashInfer/DeepGEMM block-FP8 linear (unquantized below
+# 32 rows for FlashInfer, then FP8 for DeepGEMM with or without UE8M0; FP8 at
+# every row count under batch invariance), and plain per_token_group_quant_fp8.
+_RULES = {
+    "pgq": None,
+    "fi32_ue8m0": (32, True),
+    "fi32": (32, False),
+    "dg_ue8m0": (0, True),
+}
+
+
+# 32 value heads per rank (Qwen3.6-35B-A3B at TP1) and 16 (TP2). Token counts
+# around the 32-row switch, and large enough for the kernel's 4-row tiles
+# (more than 4 rows per SM pair), where a wider FP8 store once changed the
+# norm's reduction order.
+@pytest.mark.parametrize("num_heads", [32, 16])
+@pytest.mark.parametrize("num_tokens", [1, 31, 32, 37, 300, 2210, 8192])
+@pytest.mark.parametrize("rule", list(_RULES))
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(89)),
+    reason="the FP8 (e4m3fn) output of the fused gated RMS norm requires SM89+",
+)
+@torch.inference_mode()
+def test_fused_gated_rms_norm_group_fp8_matches_chain(
+    num_tokens: int, num_heads: int, rule: str
+) -> None:
+    """The dynamic group-128 FP8 output (fused out_proj input quant, one group
+    per head) equals the bf16 kernel's output quantized by the consumer's
+    GroupScaleRule, bit for bit; below the rule's min_rows, the unquantized
+    output equals the bf16 kernel's output, bit for bit."""
+    from tests.kernels.quant_utils import group_scale_rule_quant
+    from vllm.model_executor.layers.fusion.quant_activation import GroupScaleRule
+    from vllm.models.qwen3_5.common.fused_gdn_gated_norm import (
+        fused_gdn_gated_rms_norm,
+    )
+
+    rule = None if _RULES[rule] is None else GroupScaleRule(*_RULES[rule])
+
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    dtype = torch.bfloat16
+    head_dim = 128
+    qkvz_row = 2 * (num_heads // 2) * 128 + 2 * num_heads * head_dim
+    qkvz = torch.randn(num_tokens, qkvz_row, generator=g, dtype=dtype, device="cuda")
+    z_view = qkvz[:, qkvz_row - num_heads * head_dim :]
+    x = torch.randn(
+        num_tokens, num_heads * head_dim, generator=g, dtype=dtype, device="cuda"
+    )
+    x[: min(2, num_tokens), :head_dim] = 0  # all-zero groups: the 1e-10 floor
+    weight = (torch.rand(head_dim, generator=g, device="cuda") + 0.5).to(dtype)
+    kwargs = dict(
+        z=z_view,
+        weight=weight,
+        eps=1e-6,
+        num_v_heads=num_heads,
+        head_v_dim=head_dim,
+        norm_before_gate=True,
+        activation="silu",
+    )
+
+    ref = torch.empty_like(x)
+    fused_gdn_gated_rms_norm(x=x, out=ref, **kwargs)
+    ref_q, ref_s, _ = group_scale_rule_quant(ref, rule)
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    s = torch.empty(
+        (num_heads, (num_tokens + 3) // 4 * 4), dtype=torch.float32, device="cuda"
+    )[:, :num_tokens].t()
+    unquantized = None
+    if rule is not None and rule.min_rows > 0:
+        unquantized = torch.full(
+            (rule.unquantized_rows(num_tokens), x.shape[1]),
+            float("nan"),
+            dtype=dtype,
+            device="cuda",
+        )
+    fused_gdn_gated_rms_norm(
+        x=x,
+        out=q,
+        group_scale=s,
+        group_scale_rule=rule,
+        unquantized_out=unquantized,
+        **kwargs,
+    )
+
+    if rule is not None and num_tokens < rule.min_rows:
+        assert torch.equal(unquantized.view(torch.int16), ref.view(torch.int16))
+        return
+    assert torch.equal(s, ref_s)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+    if unquantized is not None:
+        assert torch.isnan(unquantized).all()  # not written from min_rows on

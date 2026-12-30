@@ -169,6 +169,7 @@ def _async_output(
     )
     out.pending_aux_output = pending
     out._has_fault = None
+    out.check_fault = None
     return out.get_output()
 
 

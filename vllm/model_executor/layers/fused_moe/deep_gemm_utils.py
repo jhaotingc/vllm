@@ -351,8 +351,11 @@ def _scatter_fp8_ue8m0(
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUPS: tl.constexpr,
+    PACK: tl.constexpr,
 ):
-    """Scatter only local rows. Four E8M0 scale bytes form one MN-major word."""
+    """Scatter only local rows, with MN-major scales (packed_stride is their K
+    stride). PACK: four E8M0 scale bytes form one int32 word; otherwise the
+    scales stay fp32 (SM90). Without input scales, rows are quantized here."""
     token = tl.program_id(0)
     k = tl.arange(0, BLOCK_K)
     expert = tl.load(ids + token * id_stride + k * id_stride_k, k < K, -1)
@@ -383,6 +386,7 @@ def _scatter_fp8_ue8m0(
         inv_scale = ((254 - exp) << 23).to(tl.float32, bitcast=True)
         quant = tl.clamp(v * inv_scale[:, None], -448.0, 448.0)
         value = tl.reshape(quant.to(tl.float8e4nv), (GROUPS * 128,))
+        scale = (exp << 23).to(tl.float32, bitcast=True)
     else:
         scale = tl.load(
             scales + token * scale_stride_m + group * scale_stride_k,
@@ -390,12 +394,16 @@ def _scatter_fp8_ue8m0(
             0.0,
         )
         exp = scale.to(tl.uint32, bitcast=True) >> 23
-    shifted = tl.where(group < H // 128, exp << (8 * (group % 4)), 0)
-    packed = tl.sum(tl.reshape(shifted, (GROUPS // 4, 4)), axis=1)
-    p = tl.arange(0, GROUPS // 4)
+    if PACK:
+        shifted = tl.where(group < H // 128, exp << (8 * (group % 4)), 0)
+        packed = tl.sum(tl.reshape(shifted, (GROUPS // 4, 4)), axis=1)
+        p = tl.arange(0, GROUPS // 4)
     while row >= 0:
         tl.store(out + row.to(tl.int64) * out_stride + col, value, col < H)
-        tl.store(out_scales + row + p * packed_stride, packed, p * 512 < H)
+        if PACK:
+            tl.store(out_scales + row + p * packed_stride, packed, p * 512 < H)
+        else:
+            tl.store(out_scales + row + group * packed_stride, scale, group < H // 128)
         dest = tl.where(dest == row, -1, dest)
         row = tl.max(dest, axis=0)
 
@@ -417,6 +425,7 @@ def ep_scatter(
     pack_ue8m0: bool = False,
     use_psum_layout: bool = False,
     pack_fp32_ue8m0: bool = False,
+    fp32_mn_major_scales: bool = False,
 ):
     # BLOCK_E is the m_indices fill-loop tile (masked), independent of align_m.
     BLOCK_E = 128
@@ -449,7 +458,7 @@ def ep_scatter(
         USE_PSUM_LAYOUT=use_psum_layout,
     )
 
-    if pack_fp32_ue8m0:
+    if pack_fp32_ue8m0 or fp32_mn_major_scales:
         assert hidden_size % 128 == 0
         k = recv_topk.shape[1]
         _scatter_fp8_ue8m0[(recv_topk.shape[0],)](
@@ -470,6 +479,7 @@ def ep_scatter(
             k,
             triton.next_power_of_2(k),
             max(4, triton.next_power_of_2(scale_hidden_size)),
+            PACK=pack_fp32_ue8m0,
             num_warps=4,
         )
         return
@@ -544,7 +554,10 @@ def _fwd_kernel_ep_gather(
     for cur_token in range(start_cur_token, total_token_num, grid_num):
         off_d = tl.arange(0, BLOCK_D)
         accumulator = tl.zeros([BLOCK_D], dtype=tl.float32)
-        for topk_index in range(0, topk_num):
+        # Unrolled, with the rows of remote and padding routes masked rather
+        # than branched around, so all top-k row loads are in flight at once.
+        # A masked route adds 0 * 0, which leaves the fp32 sum unchanged.
+        for topk_index in tl.static_range(topk_num):
             expert_id = tl.load(
                 recv_topk_ids + cur_token * recv_topk_ids_stride0 + topk_index
             )
@@ -552,23 +565,31 @@ def _fwd_kernel_ep_gather(
             if HAS_EXPERT_MAP:
                 expert_id = apply_expert_map(expert_id, expert_map)
 
-            if expert_id >= 0:
-                source_token_index = cur_token
-                if HAS_INPUT_INDEX:
-                    source_token_index = tl.load(
-                        input_index + cur_token * input_index_stride0 + topk_index
-                    )
-                source_token_index_i64 = tl.cast(source_token_index, tl.int64)
-                acc_weight = tl.load(
+            valid = expert_id >= 0
+            source_token_index = cur_token
+            if HAS_INPUT_INDEX:
+                source_token_index = tl.where(
+                    valid,
+                    tl.load(input_index + cur_token * input_index_stride0 + topk_index),
+                    0,
+                )
+            source_token_index_i64 = tl.cast(source_token_index, tl.int64)
+            acc_weight = tl.where(
+                valid,
+                tl.load(
                     recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
-                )
-                tmp = tl.load(
-                    input_tensor
-                    + source_token_index_i64 * input_tensor_stride0
-                    + cur_block * BLOCK_D
-                    + off_d
-                )
-                accumulator += tmp.to(tl.float32) * acc_weight
+                ),
+                0.0,
+            )
+            tmp = tl.load(
+                input_tensor
+                + source_token_index_i64 * input_tensor_stride0
+                + cur_block * BLOCK_D
+                + off_d,
+                mask=valid & (off_d < BLOCK_D),
+                other=0.0,
+            )
+            accumulator += tmp.to(tl.float32) * acc_weight
 
         tl.store(
             output_tensor
@@ -636,7 +657,13 @@ def deepgemm_moe_permute(
     block_size: int | None = None,
     use_psum_layout: bool = False,
     pack_fp32_ue8m0: bool = False,
+    fp32_mn_major_scales: bool = False,
 ):
+    """With aq_scale None, aq is bf16/fp16 and each row is quantized to FP8 with
+    UE8M0 (power-of-two) group scales as it is scattered; that needs
+    pack_fp32_ue8m0 or fp32_mn_major_scales. fp32_mn_major_scales writes fp32
+    scales in DeepGEMM's MN-major TMA-aligned layout (SM90), so the grouped GEMM
+    uses them without a transpose."""
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
     H = aq.size(1)
@@ -673,6 +700,10 @@ def deepgemm_moe_permute(
         # Keep unwritten PSUM gaps finite (0xff is NaN in E8M0).
         aq_scale_out = torch.zeros(
             ((sf_k + 3) // 4, round_up(M_sum, 4)), device=device, dtype=torch.int32
+        ).T[:M_sum]
+    elif fp32_mn_major_scales:
+        aq_scale_out = torch.zeros(
+            (sf_k, round_up(M_sum, 4)), device=device, dtype=torch.float32
         ).T[:M_sum]
     elif pack_ue8m0:
         packed_sf_k = (sf_k + 3) // 4
@@ -723,6 +754,7 @@ def deepgemm_moe_permute(
         pack_ue8m0=pack_ue8m0,
         use_psum_layout=use_psum_layout,
         pack_fp32_ue8m0=pack_fp32_ue8m0,
+        fp32_mn_major_scales=fp32_mn_major_scales,
     )
 
     return aq_out, aq_scale_out, grouped_layout, inv_perm, align_used
