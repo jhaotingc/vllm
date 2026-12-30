@@ -26,7 +26,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
@@ -47,6 +47,7 @@ from vllm.distributed import (
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
+    get_input_group_scale_rule,
     get_input_quant_key,
     get_input_scale_layout,
 )
@@ -135,6 +136,12 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+from .specialized_decode import specialized_decode_config
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    from .specialized_decode.runtime.decode import SpecializedDecode, Step
 
 
 def _norm_quant_spec(
@@ -144,10 +151,11 @@ def _norm_quant_spec(
     can produce.
 
     Checked per call: keys are exposed after weight loading, and LoRA hides
-    them (requires_unquantized_input).
+    them (requires_unquantized_input). The norm follows a group-128
+    consumer's GroupScaleRule (get_input_group_scale_rule), when it has one.
     """
     layout = get_input_scale_layout(linear)
-    key = get_input_quant_key(linear, layout)
+    key = get_input_quant_key(linear, layout, group_scale_rule_aware=True)
     if key is None or (key, layout) not in NORM_QUANT:
         return None
     if key in (kFp8Dynamic128Sym, kMxfp8Dynamic):
@@ -169,8 +177,45 @@ def _fused_gdn_gated_rms_norm_quant(
     out_proj: LinearBase,
     **kwargs,
 ) -> torch.Tensor | QuantizedActivation:
-    """GDN gated norm, quantized for out_proj when it takes static FP8."""
-    if get_input_quant_key(out_proj) != kFp8StaticTensorSym:
+    """GDN gated norm, quantized for out_proj when it takes static FP8 or
+    dynamic group-128 FP8 (one group per 128-wide head)."""
+    key = get_input_quant_key(out_proj, group_scale_rule_aware=True)
+    if (
+        key == kFp8Dynamic128Sym
+        and kwargs["head_v_dim"] == 128
+        and current_platform.is_cuda()
+    ):
+        num_tokens = x.shape[0]
+        q = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
+        # Column-major scales, column stride TMA-aligned (4 rows).
+        group_scale = torch.empty(
+            (kwargs["num_v_heads"], (num_tokens + 3) // 4 * 4),
+            dtype=torch.float32,
+            device=x.device,
+        )[:, :num_tokens].t()
+        rule = get_input_group_scale_rule(out_proj)
+        unquantized = None
+        if rule is not None and rule.min_rows > 0:
+            # Written instead of q below rule.min_rows tokens, where out_proj
+            # quantizes for itself.
+            unquantized = x.new_empty((rule.unquantized_rows(num_tokens), x.shape[1]))
+        fused_gdn_gated_rms_norm(
+            x=x,
+            out=q,
+            group_scale=group_scale,
+            group_scale_rule=rule,
+            unquantized_out=unquantized,
+            **kwargs,
+        )
+        return QuantizedActivation(
+            data=q,
+            scale=group_scale,
+            orig_dtype=x.dtype,
+            orig_shape=x.shape,
+            quant_key=key,
+            unquantized=unquantized,
+        )
+    if key != kFp8StaticTensorSym:
         fused_gdn_gated_rms_norm(x=x, out=out, **kwargs)
         return out
     scale = out_proj.input_scale
@@ -268,23 +313,45 @@ class Qwen3_5RMSNorm(nn.Module):
             scale = linear.input_scale
         else:
             scale = None
+        rule = get_input_group_scale_rule(linear)
         if allreduce:
             assert residual is not None
             from .ops.fused_allreduce_norm_quant import (
                 fused_allreduce_gemma_rms_norm_quant,
             )
 
-            out = fused_allreduce_gemma_rms_norm_quant(
-                x, residual, self.weight, self.variance_epsilon, scale, key, layout
+            # FlashInfer's AR + norm + quant does not follow a GroupScaleRule.
+            out = (
+                None
+                if rule is not None
+                else fused_allreduce_gemma_rms_norm_quant(
+                    x, residual, self.weight, self.variance_epsilon, scale, key, layout
+                )
             )
             if out is not None:
                 return out
             # No FlashInfer AR+norm (unavailable or above its workspace
             # budget): explicit all-reduce, then the Triton norm-quant.
             x = tensor_model_parallel_all_reduce(x)
+        unquantized = None
+        if rule is not None and rule.min_rows > 0 and not write_y:
+            # Written instead of q below rule.min_rows tokens, where the
+            # linear quantizes for itself (with write_y, y is).
+            unquantized = x.new_empty((rule.unquantized_rows(x.shape[0]), x.shape[1]))
         q, block_scale, y = gemma_add_rms_norm_quant(
-            x, residual, self.weight, self.variance_epsilon, scale, key, write_y, layout
+            x,
+            residual,
+            self.weight,
+            self.variance_epsilon,
+            scale,
+            key,
+            write_y,
+            layout,
+            group_scale_rule=rule,
+            unquantized_out=unquantized,
         )
+        if rule is not None and rule.min_rows > 0 and write_y:
+            unquantized = y
         qa = QuantizedActivation(
             data=q,
             scale=block_scale,
@@ -292,6 +359,7 @@ class Qwen3_5RMSNorm(nn.Module):
             orig_shape=x.shape,
             quant_key=key,
             scale_layout=layout,
+            unquantized=unquantized,
         )
         return qa, y, x if residual is None else residual
 
@@ -568,6 +636,35 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
+        # decode_backend=latency_specialized: a decode executor over this
+        # backbone, built by the model state once the weights are loaded.
+        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        self.specialized_decode: SpecializedDecode | None = None
+
+    def build_specialized_decode(self) -> "SpecializedDecode":
+        from .specialized_decode.runtime.decode import SpecializedDecode
+
+        assert self.specialized_decode_config is not None
+        self.specialized_decode = SpecializedDecode(
+            self, self.specialized_decode_config
+        )
+        return self.specialized_decode
+
+    def _plan_specialized_decode(
+        self,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+    ) -> "Step | None":
+        decode = self.specialized_decode
+        if decode is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "decode_backend=latency_specialized, but no model state built "
+                    "the specialized decode (it needs Model Runner V2)"
+                )
+            return None
+        return decode.plan(positions, intermediate_tensors)
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -606,6 +703,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if self.specialized_decode_config is not None:
+            step = self._plan_specialized_decode(positions, intermediate_tensors)
+            if step is not None:
+                assert self.specialized_decode is not None
+                return self.specialized_decode.run(step, input_ids, inputs_embeds)
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -672,6 +775,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
+def _specialized_decode_model_state_cls() -> "type[ModelState]":
+    from .model_state import Qwen3_5ModelState
+
+    return Qwen3_5ModelState
+
+
 class Qwen3_5ForCausalLMBase(
     nn.Module,
     HasInnerState,
@@ -728,6 +837,10 @@ class Qwen3_5ForCausalLMBase(
         self.model = Qwen3_5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        if self.model.specialized_decode_config is not None:
+            # Only then does the model pick its model state; otherwise the
+            # model runner resolves it as before.
+            self.get_model_state_cls = _specialized_decode_model_state_cls
 
         if get_pp_group().is_last_rank:
             if config.tie_word_embeddings:
@@ -915,6 +1028,9 @@ class Qwen3_5ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
+        # decode_backend=latency_specialized: the language model's model state.
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
     def embed_input_ids(
         self,
@@ -1122,6 +1238,9 @@ class Qwen3_5MoeForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
+        # decode_backend=latency_specialized: the language model's model state.
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
         # set MoE hyperparameters
         self.set_moe_parameters()

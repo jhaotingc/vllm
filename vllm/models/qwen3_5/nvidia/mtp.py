@@ -3,6 +3,7 @@
 """Inference-only Qwen3_5 MTP model."""
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -36,6 +37,11 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from .model import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm
+from .specialized_decode.runtime import register_draft, requested
+
+if TYPE_CHECKING:
+    from .specialized_decode.runtime.decode import SpecializedDecode
+    from .specialized_decode.runtime.draft import DraftDecode
 
 
 class Qwen3_5MultiTokenPredictor(nn.Module):
@@ -99,6 +105,18 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        # decode_backend=latency_specialized: a decode executor over this
+        # drafter, built by the target model's state on the target's.
+        self.specialized_decode: DraftDecode | None = None
+        if requested(vllm_config):
+            register_draft(self)
+
+    def build_specialized_decode(self, target: "SpecializedDecode") -> "DraftDecode":
+        from .specialized_decode.runtime.draft import DraftDecode
+
+        self.specialized_decode = DraftDecode(target, self)
+        return self.specialized_decode
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -111,6 +129,12 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
+        if self.specialized_decode is not None:
+            step = self.specialized_decode.plan(positions)
+            if step is not None:
+                return self.specialized_decode.run(
+                    step, input_ids, hidden_states, inputs_embeds
+                )
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         assert hidden_states.shape[-1] == inputs_embeds.shape[-1]

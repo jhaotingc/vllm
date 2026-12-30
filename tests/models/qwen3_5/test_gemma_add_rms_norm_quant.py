@@ -246,6 +246,130 @@ def test_gemma_add_rms_norm_group128_quant_matches_chain(
     assert (dist > 0).float().mean().item() <= 1e-4
 
 
+# Both sides of GroupScaleRule(32, ...)'s switch (the SM90 FlashInfer/DeepGEMM
+# block-FP8 linear quantizes for itself below 32 rows), unaligned token counts
+# (TMA-aligned scale columns), and the 16-warp switch.
+@pytest.mark.parametrize("num_tokens", [1, 7, 31, 32, 33, 385])
+@pytest.mark.parametrize("ue8m0", [False, True])
+@pytest.mark.parametrize("has_residual", [True, False])
+@pytest.mark.parametrize("write_y", [True, False])
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="FP8 (e4m3fn) output requires SM89+",
+)
+@torch.inference_mode()
+def test_gemma_add_rms_norm_group128_quant_follows_group_scale_rule(
+    num_tokens: int, ue8m0: bool, has_residual: bool, write_y: bool
+):
+    """With the consumer's GroupScaleRule: from rule.min_rows tokens on, codes
+    and scales are exactly what the consumer computes from the kernel's own
+    normed output, scales column-major with TMA-aligned columns; below, the
+    kernel writes only the normed output (to y, or to `unquantized_out`
+    without write_y), bit for bit, for the consumer to quantize itself."""
+    from tests.kernels.quant_utils import group_scale_rule_quant
+    from vllm.model_executor.layers.fusion.quant_activation import GroupScaleRule
+    from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
+        gemma_add_rms_norm_quant,
+    )
+    from vllm.utils.math_utils import round_up
+
+    H = 2048
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    w = (torch.rand(H, generator=g, device="cuda") * 3.5 - 1.0).bfloat16()
+    x = torch.randn(num_tokens, H, generator=g, device="cuda").bfloat16()
+    residual = (torch.randn(num_tokens, H, generator=g, device="cuda") * 4).bfloat16()
+    residual[:, 7] *= 50  # outlier channel: one group with a large scale
+    rule = GroupScaleRule(min_rows=32, ue8m0=ue8m0)
+
+    # The normed output and residual of the same kernel without a rule.
+    ref_res = residual.clone() if has_residual else None
+    _, _, ref_y = gemma_add_rms_norm_quant(
+        x, ref_res, w, 1e-6, None, kFp8Dynamic128Sym, True
+    )
+    res = residual.clone() if has_residual else None
+    unquantized = None
+    if not write_y:
+        unquantized = torch.full(
+            (rule.unquantized_rows(num_tokens), H),
+            float("nan"),
+            dtype=x.dtype,
+            device=x.device,
+        )
+    q, sf, y = gemma_add_rms_norm_quant(
+        x,
+        res,
+        w,
+        1e-6,
+        None,
+        kFp8Dynamic128Sym,
+        write_y,
+        group_scale_rule=rule,
+        unquantized_out=unquantized,
+    )
+
+    if has_residual:
+        assert torch.equal(res, ref_res)
+    assert sf.shape == (num_tokens, H // 128) and sf.dtype == torch.float32
+    assert sf.stride() == (1, round_up(num_tokens, 4))
+    if write_y:
+        assert torch.equal(y.view(torch.int16), ref_y.view(torch.int16))
+    else:
+        assert y is None
+    if num_tokens < rule.min_rows:
+        if not write_y:
+            assert torch.equal(unquantized.view(torch.int16), ref_y.view(torch.int16))
+        return
+    ref_q, ref_sf, _ = group_scale_rule_quant(ref_y, rule)
+    torch.testing.assert_close(sf, ref_sf, rtol=0, atol=0)
+    assert (_fp8_codes(q) == _fp8_codes(ref_q)).all()
+    if unquantized is not None:
+        assert torch.isnan(unquantized).all()  # not written from min_rows on
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 8, 385])
+@pytest.mark.parametrize("ue8m0", [False, True])
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="FP8 (e4m3fn) output requires SM89+",
+)
+@torch.inference_mode()
+def test_gemma_add_rms_norm_group128_tma_aligned_scales(num_tokens: int, ue8m0: bool):
+    """tma_aligned_scales only pads the scales' column stride to 4 rows: codes,
+    scales and residual are bit-equal to the default layout's."""
+    from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
+        gemma_add_rms_norm_quant,
+    )
+    from vllm.utils.math_utils import round_up
+
+    H = 2048
+    g = torch.Generator(device="cuda").manual_seed(num_tokens)
+    w = (torch.rand(H, generator=g, device="cuda") * 3.5 - 1.0).bfloat16()
+    x = torch.randn(num_tokens, H, generator=g, device="cuda").bfloat16()
+    residual = (torch.randn(num_tokens, H, generator=g, device="cuda") * 4).bfloat16()
+
+    out = {}
+    for aligned in (False, True):
+        res = residual.clone()
+        q, sf, _ = gemma_add_rms_norm_quant(
+            x,
+            res,
+            w,
+            1e-6,
+            None,
+            kFp8Dynamic128Sym,
+            use_ue8m0=ue8m0,
+            tma_aligned_scales=aligned,
+        )
+        out[aligned] = (q, sf, res)
+    (q, sf, res), (q_a, sf_a, res_a) = out[False], out[True]
+    assert sf.stride() == (1, num_tokens)
+    assert sf_a.shape == sf.shape
+    assert sf_a.stride() == (1, round_up(num_tokens, 4))
+    torch.testing.assert_close(sf_a, sf, rtol=0, atol=0)
+    assert (_fp8_codes(q_a) == _fp8_codes(q)).all()
+    assert torch.equal(res_a, res)
+
+
 @torch.inference_mode()
 def test_gemma_add_rms_norm_int8_token_edge_cases():
     """All-zero rows produce zero codes/scales (no NaN) and M=0 succeeds."""

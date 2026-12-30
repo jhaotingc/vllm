@@ -17,6 +17,7 @@ as the pre-SM80 fallback where flashinfer's norm module cannot JIT-build.
 import torch
 
 import vllm.envs as envs
+from vllm.model_executor.layers.fusion.quant_activation import GroupScaleRule
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleLayout,
@@ -51,6 +52,17 @@ NORM_QUANT: dict[tuple[QuantKey, ScaleLayout | None], tuple[str, str]] = {
     (kMxfp8Dynamic, None): ("mxfp8", "swizzled_128x4"),
     (kMxfp8Dynamic, ScaleLayout.ROW_MAJOR): ("mxfp8", "row_major"),
 }
+
+
+@triton.jit
+def _ue8m0_round_up(scale):
+    """`per_token_group_quant_fp8(use_ue8m0=True)`'s scale: the smallest power
+    of two >= max(scale, 1e-10), bit-exact with the CUDA kernel (bump the
+    exponent when the mantissa is non-zero, clear the mantissa)."""
+    bits = tl.maximum(scale, 1e-10).to(tl.uint32, bitcast=True)
+    exp = (bits >> 23) & 0xFF
+    exp = exp + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
+    return (exp << 23).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -99,7 +111,7 @@ def _swizzled_128x4_off(row, g, num_k_tiles: tl.constexpr):
     )
 
 
-@triton.jit(do_not_specialize=["num_rows"])
+@triton.jit(do_not_specialize=["num_rows", "sf_stride_g"])
 def _gemma_add_rms_norm_quant_kernel(
     x_ptr,
     res_ptr,
@@ -110,6 +122,8 @@ def _gemma_add_rms_norm_quant_kernel(
     y_ptr,
     eps,
     num_rows,
+    # "fp8_group128": the column stride of the column-major scales.
+    sf_stride_g,
     H: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     # "none" (plain norm) | "fp8" | "fp8_token" | "fp8_group128"
@@ -120,6 +134,12 @@ def _gemma_add_rms_norm_quant_kernel(
     WRITE_Y: tl.constexpr,
     launch_pdl: tl.constexpr,
     TRIGGER_EARLY: tl.constexpr,
+    # "fp8_group128" only: power-of-two (UE8M0) group scales.
+    UE8M0: tl.constexpr = False,
+    # "fp8_group128" only: GroupScaleRule.min_rows. Below it the kernel
+    # writes only the normed activation, to y_ptr, which the consumer
+    # quantizes itself.
+    MIN_ROWS: tl.constexpr = 0,
 ):
     # Index the row as [G, 8, 2]: G groups of 16 (one NVFP4 block each) of 8
     # (lo, hi) pairs, so block reductions and fp4 packing need no reshapes.
@@ -226,17 +246,25 @@ def _gemma_add_rms_norm_quant_kernel(
         # per_token_group_quant_fp8 numerics (group 128): scale =
         # max(amax, eps) / 448, then x * (1 / scale), both IEEE. A group is
         # 8 consecutive 16-wide blocks of the [G, 8, 2] row view. Scales are
-        # written column-major, (num_rows, H // 128) with strides (1, num_rows).
+        # written column-major, (num_rows, H // 128) with strides
+        # (1, sf_stride_g).
         NG: tl.constexpr = G // 8
-        y32 = tl.reshape(y.to(tl.float32), (NG, 128))
-        amax = tl.maximum(tl.max(tl.abs(y32), axis=1), FP8_GROUP_EPS)
-        group_scale = tl.math.div_rn(amax, FP8_MAX)
-        inv = tl.math.div_rn(1.0, group_scale)
-        q = tl.clamp(y32 * inv[:, None], -FP8_MAX, FP8_MAX)
-        gcols = tl.reshape(cols, (NG, 128))
-        tl.store(q_ptr + row * H + gcols, q, mask=gcols < H)
-        grp = tl.arange(0, NG)
-        tl.store(sf_ptr + grp * num_rows + row, group_scale, mask=grp < H // 128)
+        if num_rows >= MIN_ROWS:
+            y32 = tl.reshape(y.to(tl.float32), (NG, 128))
+            amax = tl.maximum(tl.max(tl.abs(y32), axis=1), FP8_GROUP_EPS)
+            group_scale = tl.math.div_rn(amax, FP8_MAX)
+            if UE8M0:
+                group_scale = _ue8m0_round_up(group_scale)
+            inv = tl.math.div_rn(1.0, group_scale)
+            q = tl.clamp(y32 * inv[:, None], -FP8_MAX, FP8_MAX)
+            gcols = tl.reshape(cols, (NG, 128))
+            tl.store(q_ptr + row * H + gcols, q, mask=gcols < H)
+            grp = tl.arange(0, NG)
+            tl.store(sf_ptr + grp * sf_stride_g + row, group_scale, mask=grp < H // 128)
+        elif not WRITE_Y:
+            # GroupScaleRule: below MIN_ROWS the consumer quantizes the
+            # normed activation itself (with WRITE_Y it is stored above).
+            tl.store(y_ptr + row * H + cols, y, mask=mask)
     elif QUANT == "int8_token":
         # dynamic_scaled_int8_quant_kernel numerics: scale = amax / 127,
         # inv_scale = 0 if amax == 0 else 127 / amax, round-to-nearest-even.
@@ -264,6 +292,10 @@ def gemma_add_rms_norm_quant(
     key: QuantKey,
     write_y: bool = False,
     scale_layout: ScaleLayout | None = None,
+    use_ue8m0: bool = False,
+    tma_aligned_scales: bool = False,
+    group_scale_rule: GroupScaleRule | None = None,
+    unquantized_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Gemma RMSNorm of `x (+ residual)` quantized for the next linear.
 
@@ -281,6 +313,21 @@ def gemma_add_rms_norm_quant(
         write_y: also return the bf16 normed activation.
         scale_layout: the consumer's NVFP4/MXFP8 block-scale layout (None:
             swizzled 128x4).
+        use_ue8m0: group-128 FP8 only: round each group scale up to a power
+            of two, as `per_token_group_quant_fp8(use_ue8m0=True)` does.
+        tma_aligned_scales: group-128 FP8 only: allocate the column-major
+            scales with the row stride rounded up to a multiple of 4 (16
+            bytes), so a TMA consumer can read them in place, as
+            `per_token_group_quant_fp8(tma_aligned_scales=True)` lays them
+            out. The padding rows are allocated but not written.
+        group_scale_rule: group-128 FP8 only: the consumer's GroupScaleRule
+            (it sets UE8M0 itself, so exclusive with `use_ue8m0`; it implies
+            `tma_aligned_scales`). Below rule.min_rows tokens the kernel
+            writes only the normed activation, which the consumer quantizes
+            itself: to y with `write_y`, else to `unquantized_out`.
+        unquantized_out: with a rule whose min_rows > 0 and without
+            `write_y`: x's dtype, (rule.unquantized_rows(num_tokens), hidden),
+            contiguous.
 
     Returns:
         `(q, block_scale, y)`: quantized activation, its scales in the
@@ -293,22 +340,38 @@ def gemma_add_rms_norm_quant(
     assert residual is None or (residual.shape == x.shape and residual.is_contiguous())
     assert weight.shape == (x.shape[1],) and weight.is_contiguous()
     quant, sf_layout = NORM_QUANT[key, scale_layout]
+    assert not (use_ue8m0 or tma_aligned_scales) or quant == "fp8_group128"
+    assert group_scale_rule is None or (quant == "fp8_group128" and not use_ue8m0)
+    min_rows = 0 if group_scale_rule is None else group_scale_rule.min_rows
+    if min_rows > 0 and not write_y:
+        assert unquantized_out is not None and unquantized_out.is_contiguous()
+        assert unquantized_out.dtype == x.dtype
+        assert unquantized_out.shape == (
+            group_scale_rule.unquantized_rows(x.shape[0]),
+            x.shape[1],
+        )
+    else:
+        assert unquantized_out is None
     assert (scale is not None) == (quant in ("fp8", "nvfp4"))
     if scale is not None:
         assert scale.numel() == 1 and scale.dtype == torch.float32
     M, H = x.shape
     swizzled = sf_layout == "swizzled_128x4"
     grid_m = M
+    sf_stride_g = M
     if quant == "fp8_token":
         q = torch.empty((M, H), dtype=FP8_DTYPE, device=x.device)
         block_scale = torch.empty((M, 1), dtype=torch.float32, device=x.device)
     elif quant == "fp8_group128":
         assert H % FP8_GROUP_SIZE == 0
         q = torch.empty((M, H), dtype=FP8_DTYPE, device=x.device)
-        # Column-major, the layout the CUTLASS block-FP8 kernel reads.
+        # Column-major, the layout the CUTLASS block-FP8 kernel reads; with
+        # TMA-aligned columns, the one DeepGEMM reads in place.
+        if tma_aligned_scales or group_scale_rule is not None:
+            sf_stride_g = round_up(M, 4)
         block_scale = torch.empty(
-            (H // FP8_GROUP_SIZE, M), dtype=torch.float32, device=x.device
-        ).t()
+            (H // FP8_GROUP_SIZE, sf_stride_g), dtype=torch.float32, device=x.device
+        )[:, :M].t()
     elif quant == "int8_token":
         q = torch.empty((M, H), dtype=torch.int8, device=x.device)
         block_scale = torch.empty((M, 1), dtype=torch.float32, device=x.device)
@@ -346,9 +409,10 @@ def gemma_add_rms_norm_quant(
         scale,
         q,
         block_scale,
-        y if y is not None else x,
+        y if y is not None else (x if unquantized_out is None else unquantized_out),
         eps,
         M,
+        sf_stride_g,
         H=H,
         HAS_RESIDUAL=residual is not None,
         QUANT=quant,
@@ -360,6 +424,8 @@ def gemma_add_rms_norm_quant(
         # GB300: ~2% win at M <= 128; the prelaunched consumer grid steals
         # SMs at M >= 192 (fp8 +4-7%).
         TRIGGER_EARLY=M <= 128,
+        UE8M0=use_ue8m0 or (group_scale_rule is not None and group_scale_rule.ue8m0),
+        MIN_ROWS=min_rows,
     )
     return q, block_scale, y
 
@@ -394,6 +460,7 @@ def gemma_add_rms_norm(
         x,
         y,
         eps,
+        M,
         M,
         H=H,
         HAS_RESIDUAL=residual is not None,
